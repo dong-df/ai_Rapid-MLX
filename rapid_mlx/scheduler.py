@@ -265,6 +265,15 @@ def _common_prefix_len(a: list[int], b: list[int]) -> int:
     return low
 
 
+def _cache_persist_kwargs(request: Request) -> dict[str, Any]:
+    """Keep existing store defaults unless the request opts out."""
+    return (
+        {}
+        if getattr(request.sampling_params, "cache_persist", True)
+        else {"cache_persist": False}
+    )
+
+
 def _skip_prefix_cache(request: Request) -> bool:
     scoring = getattr(
         getattr(request, "sampling_params", None), "prompt_logprobs", None
@@ -5814,7 +5823,10 @@ class Scheduler:
             # that future requests with the same prefix but different
             # suffix get a prefix cache hit (critical for agentic multi-turn).
             stored = self.memory_aware_cache.store(
-                prompt_tokens, extracted_cache, evict_prefixes=False
+                prompt_tokens,
+                extracted_cache,
+                evict_prefixes=False,
+                **_cache_persist_kwargs(request),
             )
             _dt = _time.monotonic() - _t0
             if stored:
@@ -6338,6 +6350,7 @@ class Scheduler:
                     reconstructed,
                     evict_prefixes=False,
                     message_boundary=True,
+                    **_cache_persist_kwargs(request),
                 )
             except Exception as exc:
                 logger.debug(
@@ -9831,6 +9844,7 @@ class Scheduler:
                     list((request.prompt_token_ids or [])[:position]),
                     reconstructed,
                     evict_prefixes=False,
+                    **_cache_persist_kwargs(request),
                 )
             except Exception as exc:
                 logger.debug("[shared_prefix_snapshot] store failed: %s", exc)
@@ -11293,6 +11307,16 @@ class Scheduler:
 
             # Decode the new token using IncrementalDecoder for multi-byte
             # safety (emoji, CJK). Skip stop tokens — they are not content.
+            stop_holdback = request.sampling_params.stop_holdback
+            if (
+                stop_holdback
+                and request.sampling_params.stop
+                and request.stop_text_len is None
+            ):
+                decoder = getattr(request, "_decoder", None)
+                request.stop_text_len = (
+                    len(decoder.prev_text) if decoder else len(request.output_text)
+                )
             if response.finish_reason == "stop":
                 new_text = ""
             else:
@@ -11400,7 +11424,17 @@ class Scheduler:
             terminal_scoped_check = (
                 reasoning_stop_scope is not None and response.finish_reason is not None
             )
-            if stop_params and (finish_reason is None or terminal_scoped_check):
+            if stop_params and (
+                finish_reason is None
+                or (
+                    # Effective reason: a terminal stop or length step gets a
+                    # final scan before the held tail is released. (Only the
+                    # repetition guard above changes it, to "abort".)
+                    finish_reason in ("stop", "length")
+                    if stop_holdback
+                    else terminal_scoped_check
+                )
+            ):
                 decoder = getattr(request, "_decoder", None)
                 if decoder is not None:
                     decoded_so_far = decoder.get_full_text()
@@ -11449,7 +11483,13 @@ class Scheduler:
                             break
                 if stop_match is not None:
                     stop_str, idx = stop_match
-                    finish_reason = "stop"
+                    # A length limit already reported by the generator
+                    # sticks; the stop string is still trimmed from the text.
+                    length_wins = (
+                        finish_reason == "length" and not terminal_scoped_check
+                    )
+                    if not length_wins:
+                        finish_reason = "stop"
                     # H-03: pin WHICH user-supplied stop fired so
                     # the Anthropic adapter can surface
                     # ``stop_reason="stop_sequence"`` +
@@ -11457,7 +11497,8 @@ class Scheduler:
                     # OpenAI's ``finish_reason="stop"`` bucket
                     # already lumps EOS and stop-string together so
                     # the OpenAI surface ignores this field.
-                    output.matched_stop = stop_str
+                    if not length_wins:
+                        output.matched_stop = stop_str
                     trimmed_total = decoded_so_far[:idx]
                     request.output_text = trimmed_total
                     stop_trimmed = True
@@ -11488,6 +11529,36 @@ class Scheduler:
                         output.new_text = trimmed_total[len(prev_text) :]
                     else:
                         output.new_text = ""
+
+            if stop_params and stop_holdback:
+                # Mirror the multimodal stop tail with a separate emitted boundary.
+                # Only ``new_text`` needs the boundary: non-terminal outputs
+                # carry no cumulative ``output_text``; the terminal one is set
+                # below from the full (or stop-trimmed) text.
+                decoder = getattr(request, "_decoder", None)
+                if stop_trimmed:
+                    text = request.output_text
+                elif decoder is None:
+                    text = self._decode_tokens(request.output_token_ids)
+                elif finish_reason is not None:
+                    text = decoder.get_full_text()
+                else:
+                    text = decoder.prev_text
+                safe_upto = len(text)
+                if finish_reason is None:
+                    keep = max(len(s) for s in stop_params) - 1
+                    for size in range(min(keep, len(text)), 0, -1):
+                        if any(s.startswith(text[-size:]) for s in stop_params):
+                            safe_upto -= size
+                            break
+                # Character offsets follow the decoder's own contract:
+                # ``IncrementalDecoder.add_token`` already streams
+                # ``full_text[len(prev_text):]``, so the emitted surface is
+                # treated as append-only there too; this boundary adds no
+                # new assumption about revised prefixes.
+                emitted = request.stop_text_len or 0
+                output.new_text = text[emitted:safe_upto]
+                request.stop_text_len = safe_upto
 
             # Check if finished
             if finish_reason is not None:
@@ -11728,6 +11799,8 @@ class Scheduler:
         Any failure is swallowed with a debug log; the caller wraps this
         whole method in a broad try/except as belt-and-suspenders.
         """
+        if not getattr(request.sampling_params, "cache_persist", True):
+            return
         if request.sampling_params.prompt_logprobs is not None:
             return
         interval = getattr(self.config, "kv_disk_checkpoint_interval", 0)
@@ -11814,6 +11887,7 @@ class Scheduler:
             kv_dtype=state.kv_dtype,
             requires_full_checkpoint=state.requires_full_checkpoint,
             model_name=state.model_name,
+            **_cache_persist_kwargs(request),
         )
         state.last_checkpoint_at = new_offset
         if _path is None:
@@ -11914,6 +11988,7 @@ class Scheduler:
                                 full_token_sequence,
                                 request._extracted_cache,
                                 evict_prefixes=False,
+                                **_cache_persist_kwargs(request),
                             )
                             self._touch_boundary_entry(request)
                             _store_dt = _time.monotonic() - _store_t0

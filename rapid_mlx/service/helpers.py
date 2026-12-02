@@ -1043,6 +1043,8 @@ def _rescue_silent_drop_from_reasoning(
     matched_stop: str | None = None,
     prompt_thinking_active: bool = False,
     implicit_reasoning_until_close: bool = False,
+    reasoning_parser=None,
+    answer_started: bool | None = None,
 ) -> str | None:
     """Issue #569: never silently drop an assistant turn.
 
@@ -1067,6 +1069,8 @@ def _rescue_silent_drop_from_reasoning(
     ``reasoning_text`` as ``content``. ``reasoning_content`` stays
     populated unchanged — duplication between the two fields is the
     lesser evil vs. a silently empty response.
+    A matched request stop preserves empty content when the raw output
+    contains the active parser's answer boundary (#5996).
 
     Cases that fall through unchanged:
 
@@ -1119,6 +1123,21 @@ def _rescue_silent_drop_from_reasoning(
         return final_content
     if not reasoning_text or not reasoning_text.strip():
         return final_content
+    # A stop can remove the entire answer after reasoning closes (#5996).
+    # Require the active parser's boundary: a matched stop alone can also
+    # truncate a real answer that was misclassified as reasoning (#569).
+    # Streaming callers pass ``answer_started`` tracked across chunks;
+    # otherwise ``raw_text`` is the complete output.
+    if finish_reason == "stop" and matched_stop is not None:
+        if answer_started is None and raw_text:
+            marker = getattr(reasoning_parser, "answer_start_str", None) or getattr(
+                reasoning_parser, "reasoning_end_str", None
+            )
+            answer_started = (
+                isinstance(marker, str) and bool(marker) and marker in raw_text
+            )
+        if answer_started:
+            return final_content
     # An implicit close positively identifies the private reasoning prefix.
     # An empty answer after it must not restore that prefix as visible text.
     if raw_text and "</think>" in raw_text and "<think>" not in raw_text:
@@ -1130,7 +1149,7 @@ def _rescue_silent_drop_from_reasoning(
     # is a known interrupted-thought shape; otherwise the same thought
     # bytes appear in both ``content`` and ``reasoning_content``.
     #
-    # Current suppression matrix:
+    # Interrupted-reasoning suppression matrix:
     #
     # finish | raw starts unclosed <think> | case4 | matched_stop | prompt think | suppress
     # length | yes                         | *     | *            | *            | yes
@@ -2459,6 +2478,8 @@ def build_extended_sampling_kwargs(request) -> dict:
         value = resolver(getattr(request, name, None))
         if value is not None:
             kwargs[name] = value
+    if getattr(request, "cache_persist", True) is False:
+        kwargs["cache_persist"] = False
     # SillyTavern's ``repetition_penalty_range`` (request-only, no cascade).
     window = getattr(request, "repetition_penalty_range", None)
     if isinstance(window, int) and not isinstance(window, bool):
@@ -2516,15 +2537,13 @@ def dry_sampling_kwargs(engine: Any, request: Any) -> dict:
 
 
 def reasoning_stop_scope_kwargs(engine: Any, request: Any) -> dict:
-    """Scope user ``stop`` strings to the answer of a ``<think>`` model.
+    """Scope user ``stop`` strings to a think-tag or Inkling model's answer.
 
     Returns ``{"reasoning_stop_scope": scope}`` for a chat-shaped request
-    that sets ``stop`` while a ``<think>``-tag reasoning parser is
-    configured, and ``{}`` otherwise. The schedulers then match stops only
-    after the reasoning close marker, so a stop string the model writes
-    while reasoning no longer ends the request with empty ``content``
-    (the ``<think>`` counterpart of the harmony final-channel scoping in
-    #1049).
+    that sets ``stop`` with a supported reasoning parser, and ``{}``
+    otherwise. Stops match after the reasoning close for think-tag models
+    or from the first typed text block for Inkling. This single answer-start
+    contract does not exclude reasoning blocks that appear later.
 
     Whether generation starts inside the reasoning block comes from
     ``_should_start_in_thinking``, the predicate the routes already use to
