@@ -1428,6 +1428,8 @@ is_vlm_model = is_mllm_model
 _VENDORED_TEXT_FALLBACK_MODEL_TYPES = (
     "muse_glimmer",
     "qwen4_exp",
+    "qwen4_moe",
+    "qwen4_moe_text",
     "lfm3",
     "inkling2_loop",
 )
@@ -1445,7 +1447,9 @@ def mllm_arch_unsupported_but_text_vendored(model_name: str) -> bool:
        package (including mlx-vlm not installed at all) — so the MLLM
        lane would crash at load.
 
-    Once mlx-vlm ships the arch (e.g. Blaizzy/mlx-vlm#1838 for
+    Explicitly text-only ports (lfm3 and Qwen4 MoE) retain text routing even
+    when a vision implementation is installed. For other fallback types,
+    once mlx-vlm ships the arch (e.g. Blaizzy/mlx-vlm#1838 for
     ``muse_glimmer``) the ``find_spec`` probe finds the package and this
     returns False, restoring normal multimodal routing without a code
     change.
@@ -1456,7 +1460,7 @@ def mllm_arch_unsupported_but_text_vendored(model_name: str) -> bool:
         return False
     if config.get("model_type") not in _VENDORED_TEXT_FALLBACK_MODEL_TYPES:
         return False
-    if config["model_type"] == "lfm3":
+    if config["model_type"] in {"lfm3", "qwen4_moe", "qwen4_moe_text"}:
         return True
     import importlib.util as _importlib_util
 
@@ -1676,7 +1680,10 @@ def resolve_serving_lane_decision(
     while ``_start_mllm`` never reads it — so on a vision-capable checkpoint a
     requested spec_decode would silently be dropped and throughput would regress
     vs the text lane. Route such a model back onto the text lane (where the
-    requested decoder is honoured) with reason ``text_lane_speculative_decode``.
+    requested decoder is honoured) with reason ``text_lane_speculative_decode``,
+    including when ``force_text`` is also set (as Desktop does alongside
+    ``--speculative-config``). Plain ``force_text`` without a speculative
+    decoder, or on a text checkpoint, still reports ``text_lane_forced``.
 
     Precedence is explicit text, incompatible requested speculative decoding,
     hard resource admission, explicit MLLM, then automatic capability
@@ -1685,6 +1692,10 @@ def resolve_serving_lane_decision(
     measured physical-memory floor.
     """
     if force_text:
+        if requested_spec_decode not in (None, "none") and is_mllm_model(model_name):
+            return ServingLaneDecision(
+                False, "text_lane_speculative_decode", auto_text_fallback=True
+            )
         return ServingLaneDecision(False, "text_lane_forced")
     # A requested speculative decoder is only honoured by the text lane
     # (``_start_llm`` consumes ``scheduler_config.spec_decode``; ``_start_mllm``

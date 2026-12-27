@@ -71,11 +71,14 @@ RAPID_MODEL_TYPES: frozenset[str] = frozenset(
         "k2_horizon",
         "lfm3",
         "lfm3_vl",
+        "minicpm5_moe",
         "minicpmv4_7",
         "muse_glimmer",
         "nemotron_h_puzzle",
         "nemotron_labs_diffusion",
         "qwen4_exp",
+        "qwen4_moe",
+        "qwen4_moe_text",
     }
 )
 
@@ -967,6 +970,10 @@ def _target_status(args: Any) -> tuple[str | None, tuple[str, bool] | None]:
         or getattr(args, "format", None) is not None
     ):
         return None, None
+    from rapid_mlx.models.deepseek_v41_native.artifacts_1214 import is_flash_1214
+
+    if is_flash_1214(model):
+        return None, None
     if os.path.exists(model):
         return ("skipped", None) if skipped else (None, (model, True))
     if "/" not in model or _is_catalog_or_registry_model(model):
@@ -1010,7 +1017,10 @@ def _emit_rejection(args: Any, exc: PreflightRejectedError) -> None:
 
         set_failure_stage("preflight")
         emit_model_serve_failed(exc, alias_or_path=shown, failure_stage="preflight")
-    else:
+    elif args.command == "pull":
+        # Only ``pull`` is a pull. chat/run/bench rejections used to be
+        # recorded as pull failures here; they neither pull nor serve, so
+        # they emit no lifecycle failure event.
         from rapid_mlx.telemetry.model_events import emit_model_pull_failed
 
         emit_model_pull_failed(exc, model_ref=shown)
@@ -1044,7 +1054,66 @@ class CatalogMemoryFit:
     floor_gib: float | None
 
 
+# ``serve --ssd-offload`` sets this switch before any admission check runs.
+SSD_OFFLOAD_ENV = "RAPID_MLX_QWEN4_PLE_OFFLOAD"
+
+
+def ssd_offload_requested() -> bool:
+    from rapid_mlx._env import env_truthy
+
+    return env_truthy(SSD_OFFLOAD_ENV)
+
+
+def effective_memory_profile(profile: Any) -> Any:
+    """Return ``profile`` with its SSD-offload floors when the user opted in."""
+    ssd_floor = getattr(profile, "ssd_offload_min_memory_gb", None)
+    if profile is None or ssd_floor is None or not ssd_offload_requested():
+        return profile
+    resident = getattr(profile, "ssd_offload_resident_memory_gb", None)
+    return replace(
+        profile,
+        min_memory_gb=ssd_floor,
+        resident_memory_gb=resident or profile.resident_memory_gb,
+    )
+
+
+def resident_inspection(
+    profile: Any, inspection: Inspection, ram_bytes: int | None
+) -> Inspection | None:
+    """Size ``inspection`` by what serve keeps in memory for a catalog alias.
+
+    A catalog entry with a qualified resident footprint keeps part of its
+    weights on SSD, so the on-disk payload overstates memory. ``None`` means
+    serve's enforced memory floor refuses this Mac. Other profiles are
+    returned unchanged.
+    """
+    profile = effective_memory_profile(profile)
+    resident = getattr(profile, "resident_memory_gb", None)
+    if resident is None:
+        return inspection
+    if _enforced_memory_floor(profile, ram_bytes):
+        return None
+    return replace(
+        inspection, weight_bytes=min(inspection.weight_bytes, int(resident * _GIB))
+    )
+
+
+def ssd_offload_hint(profile: Any, alias: str, ram_bytes: int | None) -> str | None:
+    """Tell a user on a mid-size Mac that ``--ssd-offload`` makes this fit."""
+    ssd_floor = getattr(profile, "ssd_offload_min_memory_gb", None)
+    if ssd_floor is None or ram_bytes is None or ssd_offload_requested():
+        return None
+    if ram_bytes < ssd_floor * _GIB:
+        return None
+    return (
+        f"  This Mac can run it in SSD mode (keeps large embedding tables on "
+        f"SSD, needs {ssd_floor:g} GB):\n"
+        f"    rapid-mlx serve {alias} --ssd-offload"
+    )
+
+
 def _enforced_memory_floor(profile: Any, ram_bytes: int | None) -> bool:
+    profile = effective_memory_profile(profile)
     floor = profile.min_memory_gb
     return bool(
         getattr(profile, "enforce_min_memory", False)
@@ -1078,7 +1147,7 @@ def catalog_memory_fit(
         from rapid_mlx.recommendations import recommendation_footprint_gb
         from rapid_mlx.runtime.resident_models import measured_image_estimate_bytes
 
-        profile = resolve_profile(alias)
+        profile = effective_memory_profile(resolve_profile(alias))
         if profile is None:
             return unknown
         budget = _working_set_budget(ram_bytes, recommended_working_set_bytes)
@@ -1160,7 +1229,7 @@ def catalog_memory_refusal(
         from rapid_mlx.model_aliases import resolve_profile
         from rapid_mlx.model_sizes import size_bytes
 
-        profile = resolve_profile(alias)
+        profile = effective_memory_profile(resolve_profile(alias))
         if profile is None:
             return None
         if _enforced_memory_floor(profile, ram_bytes):
@@ -1421,7 +1490,8 @@ def inform_if_footprint_exceeds_memory(
 def _check_catalog_memory_fit(args: Any) -> None:
     try:
         if (
-            args.command not in ("serve", "pull")
+            args.command not in ("serve", "pull", "chat", "run", "bench")
+            or not getattr(args, "model", None)
             or getattr(args, "no_preflight", False)
             or getattr(args, "disk_stream", False)
             or os.path.exists(args.model)
@@ -1429,12 +1499,20 @@ def _check_catalog_memory_fit(args: Any) -> None:
             return
         from rapid_mlx.cli import _cache_runnability
         from rapid_mlx.model_aliases import resolve_profile
+        from rapid_mlx.models.deepseek_v41_native.artifacts_1214 import (
+            flash_1214_cache_status,
+            is_flash_1214,
+        )
 
         alias = getattr(args, "_original_alias", None) or args.model
         profile = resolve_profile(alias)
         if profile is None:
             return
-        cached = _cache_runnability(profile.hf_path) is True
+        cached = (
+            flash_1214_cache_status().missing_bytes == 0
+            if is_flash_1214(args.model)
+            else _cache_runnability(profile.hf_path) is True
+        )
         if args.command == "pull" and cached:
             return
         ram = physical_ram_bytes()
@@ -1446,7 +1524,20 @@ def _check_catalog_memory_fit(args: Any) -> None:
             recommended_working_set_bytes=recommended,
             cached=cached,
         )
-        if result is None or (args.command == "pull" and result.kind != "memory_floor"):
+        # ``pull`` applies the same admission decision as an uncached
+        # ``serve`` (#6222): a Mac that cannot load the alias must not be
+        # asked to download it first. ``--no-preflight`` remains the escape
+        # hatch for moving files to a bigger Mac.
+        if result is None:
+            return
+        # ``serve`` keeps the full admission decision, GPU-budget rule
+        # included. The first-download entry points refuse only below the
+        # published floor: a Mac that meets the floor loads the alias once
+        # it is cached (cached models skip the budget rule), so refusing
+        # the download would remove the only path that works today on such
+        # machines (#6222 review). Floor values themselves stay the
+        # maintainer's call.
+        if args.command != "serve" and result.kind != "memory_floor":
             return
         budget = result.budget_bytes or _working_set_budget(ram, None)
         footprint = result.footprint_bytes
@@ -1467,6 +1558,8 @@ def _check_catalog_memory_fit(args: Any) -> None:
             f"of unified memory; this Mac has {_gb(ram)}.",
             file=sys.stderr,
         )
+        if hint := ssd_offload_hint(profile, alias, ram):
+            print(hint, file=sys.stderr)
     elif footprint is not None and budget is not None:
         print(
             f"\n  ✗ {alias} needs ~{_gb(footprint)} of GPU memory; "
@@ -1510,7 +1603,7 @@ def _check_catalog_memory_fit(args: Any) -> None:
             pass
     elif label is not None and label != "text":
         print(f"  No {label} model in the catalog fits this Mac.", file=sys.stderr)
-        print("  See every model and its size: rapid-mlx models", file=sys.stderr)
+        print("  See every model and its size: rapid-mlx models --all", file=sys.stderr)
     else:
         print(
             "  Pick a smaller or more quantized build: rapid-mlx models",

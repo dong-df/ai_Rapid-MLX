@@ -16,6 +16,16 @@ import Observation
 @MainActor
 @Observable
 final class ChatViewModel {
+    /// Advances only for a completed, non-empty live reply, never restored history.
+    private(set) var successfulReplyCount = 0
+    /// Whether the reply that last advanced ``successfulReplyCount`` had code.
+    private(set) var lastSuccessfulReplyHasCode = false
+
+    private func noteSuccessfulReply(_ text: String) {
+        lastSuccessfulReplyHasCode = ChatNextStepHint.containsCode(text)
+        successfulReplyCount += 1
+    }
+
     /// The ACTIVE conversation's live message buffer. All streaming /
     /// append / update goes through here; ``persistActive()`` snapshots it
     /// into ``conversations`` + disk at each turn boundary (M3 history).
@@ -365,6 +375,7 @@ final class ChatViewModel {
     /// transcripts never read or overwrite the user's conversation history.
     /// Production keeps the default enabled.
     private let persistsConversations: Bool
+    private let persistsPrefixCache: Bool
     private let conversationStoreURL: URL?
     private var drafts = ConversationDrafts()
     @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
@@ -452,6 +463,8 @@ final class ChatViewModel {
     private let onImageReplyDelivered: @MainActor () -> Void
     /// Injectable so conversation deletion can remove extracts in isolated tests.
     private let documentCache: DocumentContentCache
+    /// Off for surfaces with no conversation list to name.
+    private let generatesTitles: Bool
 
     init(
         client: ChatStreamClient = ChatStreamClient(),
@@ -468,7 +481,9 @@ final class ChatViewModel {
         conversationStoreURL: URL? = nil,
         onProductValueDelivered: @escaping @MainActor (ProductValueKind) -> Void = { _ in },
         onImageReplyDelivered: @escaping @MainActor () -> Void = {},
-        documentCache: DocumentContentCache = .shared
+        documentCache: DocumentContentCache = .shared,
+        generatesTitles: Bool = true,
+        persistsPrefixCache: Bool = true
     ) {
         self.client = client
         self.chatBackendConfig = chatBackendConfig ?? ChatBackendConfig()
@@ -482,10 +497,12 @@ final class ChatViewModel {
         self.memoryStore = memoryStore
         self.server = server
         self.persistsConversations = persistsConversations
+        self.persistsPrefixCache = persistsPrefixCache
         self.conversationStoreURL = conversationStoreURL
         self.onProductValueDelivered = onProductValueDelivered
         self.onImageReplyDelivered = onImageReplyDelivered
         self.documentCache = documentCache
+        self.generatesTitles = generatesTitles
         // Absent preferences enable tools; explicit stored false disables them.
         var disabled = Set<String>()
         for def in tools.definitions {
@@ -767,6 +784,10 @@ final class ChatViewModel {
         return servingLane == "text"
     }
 
+    var backgroundCompletionClient: BackgroundCompletionClient {
+        BackgroundCompletionClient(cachePersist: persistsPrefixCache ? nil : false)
+    }
+
     /// Ask the model to name this conversation and to propose what to ask
     /// next. Runs at the turn boundary; every reason not to is checked here,
     /// on the main actor, before anything is spawned.
@@ -783,6 +804,7 @@ final class ChatViewModel {
         let conversationID = activeConversationID
         let epoch = conversationEpoch
         let transcript = messages
+        let client = backgroundCompletionClient
         followUp = .pending
         followUpAnchorID = turn.assistantID
         // Alias, endpoint, and credential are one lifecycle snapshot. Reading
@@ -794,19 +816,21 @@ final class ChatViewModel {
             alias: alias
         )
 
-        scheduleTitle(for: conversationID, transcript: transcript) { _ in
-            guard let target = Self.revalidatedBackgroundTarget(
-                scheduledTarget,
-                state: server.state,
-                activePort: server.activePort,
-                activeBearer: server.activeBearer
-            ) else { return nil }
-            guard let prompt = ConversationTitleSuggestion.messages(forFirstExchange: transcript)
-            else { return nil }
-            return await BackgroundCompletionClient().complete(
-                prompt, target: target, maxTokens: 24,
-                temperature: 0.2, deadline: .seconds(15)
-            )
+        if generatesTitles {
+            scheduleTitle(for: conversationID, transcript: transcript) { _ in
+                guard let target = Self.revalidatedBackgroundTarget(
+                    scheduledTarget,
+                    state: server.state,
+                    activePort: server.activePort,
+                    activeBearer: server.activeBearer
+                ) else { return nil }
+                guard let prompt = ConversationTitleSuggestion.messages(forFirstExchange: transcript)
+                else { return nil }
+                return await client.complete(
+                    prompt, target: target, maxTokens: 24,
+                    temperature: 0.2, deadline: .seconds(15)
+                )
+            }
         }
 
         backgroundAssist = Task { [weak self] in
@@ -820,7 +844,6 @@ final class ChatViewModel {
                 self.clearFollowUps(anchoredTo: turn.assistantID)
                 return
             }
-            let client = BackgroundCompletionClient()
             let followUpPrompt = FollowUpSuggestion.messages(forTurn: transcript)
             let suggestions: String?
             if let followUpPrompt {
@@ -1685,6 +1708,10 @@ final class ChatViewModel {
                 messages.replaceSubrange(index..<messages.count, with: rows)
                 treeShapeVersion += 1
                 if snapshot.state == .finished {
+                    if !Task.isCancelled,
+                       let reply = rows.last(where: { $0.role == .assistant && $0.status == .complete && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                        noteSuccessfulReply(reply.content)
+                    }
                     if let row = rows.last(where: { $0.role == .assistant && $0.status == .complete && !$0.content.isEmpty }),
                        let reader = await session.completedGenerationReader() { completedGeneration = (reader, row.id) }
                     break
@@ -2940,6 +2967,7 @@ final class ChatViewModel {
                    let delivered = currentMessage(index: currentPlaceholder),
                    delivered.status == .complete,
                    !delivered.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    noteSuccessfulReply(delivered.content)
                     if usedImageInput { onImageReplyDelivered() }
                     else { onProductValueDelivered(.chatReply) }
                 }
@@ -3125,7 +3153,8 @@ final class ChatViewModel {
                         resolved.repetitionPenaltyIsImplicitDefault,
                     tools: definitions.isEmpty ? nil : definitions,
                     enableThinking: resolved.enableThinking,
-                    supportsImageInput: wireSupportsImageInput
+                    supportsImageInput: wireSupportsImageInput,
+                    cachePersist: persistsPrefixCache ? nil : false
                 )
             } else {
                 request = ChatStreamClient.Request(
@@ -3134,7 +3163,8 @@ final class ChatViewModel {
                     maxTokens: isEarlyEmptyRetryRound ? 2048 : 4096,
                     tools: definitions.isEmpty ? nil : definitions,
                     enableThinking: false,
-                    supportsImageInput: wireSupportsImageInput
+                    supportsImageInput: wireSupportsImageInput,
+                    cachePersist: persistsPrefixCache ? nil : false
                 )
             }
             // Classify the delivered value from the authoritative wire

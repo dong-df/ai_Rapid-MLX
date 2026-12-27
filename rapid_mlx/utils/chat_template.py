@@ -1232,7 +1232,9 @@ _NATIVE_LEVEL_TIERS: dict[str, str] = {"max": "xhigh"}
 #     derived name are path-constrained by the effort value and not searched;
 #   * the test is ``{% if <var> not in ('a', 'b') %}``, alone or ``or``-ed only
 #     with definedness guards on the same variable (Hy3's ``not
-#     reasoning_effort is defined or …``) — never under ``and`` / ``not`` and
+#     reasoning_effort is defined or …``), or conjoined with presence guards
+#     on that same variable (Qwen4's ``reasoning_effort is not none and …``),
+#     never under arbitrary ``and`` / ``not`` conditions and
 #     never with an unrelated disjunct that could enter the block for a valid
 #     value;
 #   * the block body — at its top level — is a bare ``{{ raise_exception(...) }}``
@@ -1330,9 +1332,23 @@ def _guaranteed_membership(test, nodes):
     """Return the single ``<x> not in <y>`` Compare whose failure alone enters
     the block: the whole test, or one disjunct of an ``or`` whose every other
     disjunct is a definedness guard on the same variable (Hy3's ``not
-    reasoning_effort is defined or reasoning_effort not in [...]``). ``and``,
-    ``not`` and unrelated disjuncts make the block reachable for valid values
-    or skippable for invalid ones, so they disqualify the test."""
+    reasoning_effort is defined or reasoning_effort not in [...]``). Presence
+    guards on the same variable may be conjoined: they are true for every
+    nonempty effort name. Other conditions can bypass validation."""
+    if isinstance(test, nodes.And):
+        parts = _conjuncts(test, nodes)
+        comparisons = [part for part in parts if isinstance(part, nodes.Compare)]
+        if len(comparisons) != 1:
+            return None
+        found = _guaranteed_membership(comparisons[0], nodes)
+        if found is None:
+            return None
+        compare, tested = found
+        if all(
+            part is compare or _is_presence_guard(part, tested, nodes) for part in parts
+        ):
+            return found
+        return None
     parts = _disjuncts(test, nodes)
     compares = [
         part
@@ -1492,7 +1508,7 @@ def _is_thinking_disabled_guard(expr, nodes) -> bool:
 
 
 def _body_unconditionally_rejects_or_defaults(
-    body, tested: str, levels: tuple[str, ...], nodes
+    body, tested: str, levels: tuple[str, ...], nodes, *, allow_default: bool = True
 ) -> bool:
     for stmt in body:
         if isinstance(stmt, nodes.Output) and any(
@@ -1500,7 +1516,8 @@ def _body_unconditionally_rejects_or_defaults(
         ):
             return True
         if (
-            isinstance(stmt, nodes.Assign)
+            allow_default
+            and isinstance(stmt, nodes.Assign)
             and isinstance(stmt.target, nodes.Name)
             and stmt.target.name == tested
             and isinstance(stmt.node, nodes.Const)
@@ -1729,6 +1746,29 @@ def _bound_names(stmt, nodes) -> set[str]:
     return names
 
 
+def _negated_dictionary_membership(test, nodes):
+    """Match ``not (x in levels)`` with an optional ``x is string`` conjunct."""
+    if not isinstance(test, nodes.Not):
+        return None
+    compare = test.node
+    type_check = None
+    if isinstance(compare, nodes.And):
+        type_check, compare = compare.left, compare.right
+    if not (
+        isinstance(compare, nodes.Compare)
+        and isinstance(compare.expr, nodes.Name)
+        and len(compare.ops) == 1
+        and compare.ops[0].op == "in"
+    ):
+        return None
+    tested = compare.expr.name
+    if type_check is not None and not _is_named_test(
+        type_check, tested, "string", nodes
+    ):
+        return None
+    return compare, tested
+
+
 def _dict_reasoning_effort_levels(stmts, derived, dictionaries, nodes):
     """Find string-key dictionary validation, including called effort macros.
 
@@ -1777,6 +1817,9 @@ def _dict_reasoning_effort_levels(stmts, derived, dictionaries, nodes):
                     dictionaries[name] = levels
         elif isinstance(stmt, nodes.If):
             found = _guaranteed_membership(stmt.test, nodes)
+            allow_default = found is not None
+            if found is None:
+                found = _negated_dictionary_membership(stmt.test, nodes)
             if found is not None:
                 compare, tested = found
                 container = compare.ops[0].expr
@@ -1787,7 +1830,7 @@ def _dict_reasoning_effort_levels(stmts, derived, dictionaries, nodes):
                     tested in derived
                     and levels
                     and _body_unconditionally_rejects_or_defaults(
-                        stmt.body, tested, levels, nodes
+                        stmt.body, tested, levels, nodes, allow_default=allow_default
                     )
                 ):
                     return levels
@@ -2887,7 +2930,19 @@ def _render_chat_template(
         return prompt + "\nassistant:" if add_generation_prompt else prompt
 
     if enable_thinking is None:
-        enable_thinking = "coder" not in model_name.lower()
+        native_effort = (chat_template_kwargs or {}).get("reasoning_effort")
+        native_levels = (
+            detect_native_reasoning_effort_levels(
+                getattr(template_applicator, "chat_template", None), tools=tools
+            )
+            if native_effort == "off"
+            else None
+        )
+        enable_thinking = (
+            False
+            if native_levels and "off" in native_levels
+            else "coder" not in model_name.lower()
+        )
 
     template_kwargs: dict = {
         "tokenize": False,

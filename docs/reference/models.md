@@ -26,18 +26,36 @@ streaming, named XML tools, and thinking on/off use the existing parsers.
 The [October 27 qualification record](../engineering/performance/2026-10-27-trending-models.md)
 records the serving evidence for that checkpoint.
 
-## Text and vision
+## Muse Glimmer 1.5
 
-LFM3 1.7B (`lfm3-1.7b-8bit`) handles text, and LFM3-VL 2B
-(`lfm3-vl-2b-8bit`) accepts images as well as text. Both use pinned 8-bit
-checkpoints and are available in Desktop. Start either from the CLI:
+Meta's Apache-2.0 Muse Glimmer 1.5 30B is available in the CLI and Desktop as
+`muse-glimmer-1.5-30b-4bit`. The pinned 4-bit checkpoint downloads about
+19.5 GB and requires at least 24 GB of unified memory. It supports text chat,
+separate reasoning output, and streaming and non-streaming function calls.
 
 ```bash
-rapid-mlx serve lfm3-1.7b-8bit
-# Or, for image understanding:
-rapid-mlx serve lfm3-vl-2b-8bit
+rapid-mlx serve muse-glimmer-1.5-30b-4bit
 ```
 
+The alias defaults to `low` reasoning effort for quick replies. For harder problems send `reasoning_effort` (`medium`, `high` or `xhigh`) per request, or pass `--default-reasoning-effort` at startup.
+
+To opt in to DFlash, add `--speculative-config '{"method":"dflash"}'`.
+The pinned draft model adds about 5.5 GB to the download.
+
+## Text and vision
+
+LFM3 1.7B handles text, and LFM3-VL 2B accepts images as well as text.
+Both are available in Desktop with pinned 4-bit and 8-bit checkpoints.
+The 4-bit downloads are about 0.99 GB for text and 1.61 GB for vision.
+Both have an 8 GB system memory requirement.
+
+```bash
+rapid-mlx serve lfm3-1.7b-4bit
+# Or, for image understanding:
+rapid-mlx serve lfm3-vl-2b-4bit
+```
+
+Use `lfm3-1.7b-8bit` or `lfm3-vl-2b-8bit` for the 8-bit checkpoints.
 Send images using the [multimodal request format](../guides/multimodal.md).
 
 Ternary Bonsai 2.5 27B (`bonsai2.5-27b-2bit`) is a 2-bit build that accepts
@@ -89,7 +107,7 @@ The flag may be repeated for up to 32 directories and requires `--json`; it cann
 be combined with `--cached`, `--search` or `--modality`. Ordinary `models --json`
 and existing collection-root discovery retain their behavior.
 
-Run `rapid-mlx models` to browse current text and vision aliases. Start a recommended text model with `rapid-mlx chat` or `rapid-mlx serve <alias>`. For images in a request, follow the [multimodal guide](../guides/multimodal.md).
+Run `rapid-mlx models --all` to browse current text and vision aliases. Start a recommended text model with `rapid-mlx chat` or `rapid-mlx serve <alias>`. For images in a request, follow the [multimodal guide](../guides/multimodal.md).
 
 ## DeepSeek V4.1 Flash 1017
 
@@ -102,6 +120,31 @@ rapid-mlx serve deepseek-v41-flash-1017
 
 The default serves one request at a time. For concurrent requests, pass `--dsv41-lanes 2`, `4`, or `8` to `rapid-mlx serve`; this turns drafting off. `--dsv41-lanes 1` (the default) or `--no-dsv41-lanes` keeps serial drafting. The retired `RAPID_MLX_DSV41_LANES` environment variable now causes a startup error even when set to `1` or an empty value; unset it and use the CLI option. Non-default lane counts are only supported for native DeepSeek V4.1 models; `1` and `--no-dsv41-lanes` are harmless on other serving routes. See the [0.16.6 release notes](../release-notes/v0.16.6.md) for the pinned weights and runtime details.
 
+## DeepSeek V4.1 Flash 1214
+
+`deepseek-v41-flash-1214` serves experimental text-only OpenAI chat on Apple
+Silicon. It requires 192 GiB of unified memory and has an estimated resident
+footprint of 165 GiB. The default uses serial greedy decoding with DSpark at
+depth 2. The input limit is 65,536 tokens and the output limit is 4,096 tokens.
+Thinking defaults to on at the official template's high effort (75). Set
+`chat_template_kwargs.enable_thinking` to `false` for direct answers.
+The lane supports function tools in both streaming and non-streaming chat,
+including the OpenAI `tool_choice` modes and `parallel_tool_calls`.
+A follow-up request that extends the previous delivered one resumes from the
+longest shared prefix (in 32-token steps) instead of processing it again.
+A new prompt is read at about 60–70 tokens per second on a 256 GB Mac Studio,
+so a 65,536-token prompt takes about 17 minutes the first time. Follow-up turns
+in the same conversation start in 1–2 seconds.
+
+```bash
+rapid-mlx pull deepseek-v41-flash-1214
+rapid-mlx serve deepseek-v41-flash-1214
+```
+
+Both commands use the same pinned files: six UD-IQ2_XXS target shards, the
+DSpark draft GGUF, and the official tokenizer. A complete verified cache can
+serve offline. The 1214 server encodes prompts with the official 1214 text format.
+
 ## Optional checkpoint revision
 
 A bundled `aliases.json` profile may declare `"revision": "<40 lowercase hex characters>"`.
@@ -113,6 +156,11 @@ sharing a repository (case-insensitive) must agree, including pinned versus
 unpinned entries; target qualification pins must also agree on that profile.
 Pinned aliases keep their Hub identity instead of selecting an unversioned
 external model directory. An explicitly selected local path remains local.
+Flash 1214 can reuse a complete set of pinned files for either repository from
+the default external model folders or a root listed in `RAPID_MLX_EXTRA_MODEL_ROOTS`,
+using `<root>/<publisher>/<repo>/` with GGUF shards in their original subfolder or
+directly in the repository folder. Rapid-MLX checks the SHA-256 digests before use
+and downloads missing files only for repository groups that still need them.
 
 Catalog and parser ship together in each Python release. Replacing a bundled
 catalog with one from a newer release is unsupported: older parsers reject
@@ -169,8 +217,13 @@ TensorFold; use a curl or Python install for these profiles. See the
 [Share Compute runtime setup](../guides/share-compute.md) for details:
 
 ```bash
-~/.rapid-mlx/bin/python -m pip install "mlx==0.32.3" "mlx-audio==0.5.3" "tensorfold @ git+https://github.com/ashhart/TensorFold.git@cb2ebf0540f42604e2759b2ddef497861e928248"
+~/.rapid-mlx/bin/python -m pip install 'mlx>=0.32.4,<=0.32.5' 'mlx-audio==0.5.3'
+~/.rapid-mlx/bin/python -m pip install --no-deps \
+  'tensorfold @ git+https://github.com/ashhart/TensorFold.git@cb2ebf0540f42604e2759b2ddef497861e928248'
 ```
+
+Install the pinned runtime after its dependencies. TensorFold 0.6.6 declares
+`mlx<0.32.4` on macOS, so the source install uses `--no-deps`.
 
 This dependency remains an explicit opt-in because it is not available as an
 indexed wheel. The normal `rapid-mlx` package and its extras do not install it.

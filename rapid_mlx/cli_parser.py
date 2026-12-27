@@ -10,6 +10,7 @@ on this module (not on :mod:`rapid_mlx.cli`) to affect parser construction.
 
 import argparse
 import copy
+import difflib
 import sys
 import textwrap
 
@@ -64,9 +65,48 @@ def _stamp_port_explicit(args: argparse.Namespace) -> argparse.Namespace:
 class _PortContextArgumentParser(argparse.ArgumentParser):
     """Record bind-port provenance and explicit serve options after parsing."""
 
+    def _unrecognized_hint(self, message: str) -> str:
+        """Next step for an option the subcommand does not have."""
+        prefix = "unrecognized arguments: "
+        if not message.startswith(prefix):
+            return ""
+        argv = getattr(self, "_supplied_args", None) or sys.argv[1:]
+        sub = next(
+            (
+                action
+                for action in self._actions
+                if isinstance(action, argparse._SubParsersAction)
+            ),
+            None,
+        )
+        choices = sub.choices if sub else {}
+        command = next((arg for arg in argv if arg in choices), None)
+        if command is None:
+            return ""
+        flags = [
+            t.split("=")[0] for t in message[len(prefix) :].split() if t[:1] == "-"
+        ]
+        known = [f for act in choices[command]._actions for f in act.option_strings]
+        lines = []
+        takes_model = any(
+            act.dest == "model" and not act.option_strings
+            for act in choices[command]._actions
+        )
+        if takes_model and any(flag in ("--model", "-m") for flag in flags):
+            lines.append(
+                f"The model is the first argument, not an option: "
+                f"rapid-mlx {command} <model>"
+            )
+        for flag in flags:
+            close = difflib.get_close_matches(flag, known, n=1, cutoff=0.75)
+            if close and flag not in ("--model", "-m"):
+                lines.append(f"Did you mean {close[0]}?")
+        lines.append(f"See the options for this command: rapid-mlx {command} --help")
+        return "\n  " + "\n  ".join(lines)
+
     def error(self, message):
         try:
-            super().error(message)
+            super().error(message + self._unrecognized_hint(message))
         except SystemExit as exc:
             from .telemetry.server_start import set_exit_reason
 
@@ -75,6 +115,7 @@ class _PortContextArgumentParser(argparse.ArgumentParser):
 
     def parse_args(self, args=None, namespace=None):
         supplied_args = sys.argv[1:] if args is None else list(args)
+        self._supplied_args = supplied_args
         if args is None and namespace is None:
             parsed = super().parse_args()
         elif namespace is None:
@@ -127,7 +168,7 @@ def _add_disable_disk_caches_arg(parser: argparse.ArgumentParser) -> None:
         help=(
             "Write no optional caches to disk: no prefix-cache snapshot at "
             "shutdown or idle unload (and none loaded at startup), no KV "
-            "checkpoints, no vision prefix-cache disk tier. Takes precedence "
+            "checkpoints, no text or vision prefix-cache disk tier. Takes precedence "
             "over periodic KV checkpoints and APC_DISK_ENABLED. Also "
             "set by RAPID_MLX_DISABLE_DISK_CACHES=1."
         ),
@@ -554,6 +595,22 @@ def _add_serve_parser(
         "model", nargs="?", type=str, help="Model to serve"
     ).completer = alias_completer
     serve_parser.add_argument(
+        "--loop",
+        type=int,
+        default=None,
+        help="Qwen4-Exp core passes (1 disables looping, including any bundled loop adapter). Disables speculative decoding and prefix reuse when active.",
+    )
+    serve_parser.add_argument(
+        "--loop-adapter",
+        help="Loop adapter directory or HF repo[:subdir] (default: MLX pack for the selected pass count).",
+    )
+    serve_parser.add_argument(
+        "--loop-adaptive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable 4-stream HC syndrome adaptive early-exit when serving a Qwen4 loop adapter (default: follow adapter manifest).",
+    )
+    serve_parser.add_argument(
         "--cua-only",
         action="store_true",
         help=(
@@ -836,6 +893,19 @@ def _add_serve_parser(
         help="Max entries in prefix cache (default: 100, legacy mode only)",
     )
     # Memory-aware cache options (recommended for large models)
+    serve_parser.add_argument(
+        "--prefix-cache-disk-gb",
+        type=float,
+        default=None,
+        help=(
+            "Disk space in GiB for conversations that no longer fit in memory, "
+            "so that returning to one does not read it again. Counts what "
+            "models that are not running left there (default: up to 20, at most "
+            "half of the free space; 0 turns it off). Text lane only: add "
+            "--no-mllm for a model with vision. "
+            "Overruled by --disable-disk-caches."
+        ),
+    )
     serve_parser.add_argument(
         "--cache-memory-mb",
         type=int,
@@ -1468,6 +1538,16 @@ def _add_serve_parser(
     # any local user). Inline value still works for backwards-compat
     # with existing scripts; if both are set, the inline value wins.
     serve_parser.add_argument(
+        "--ssd-offload",
+        action="store_true",
+        default=False,
+        help=(
+            "SSD mode: keep large embedding tables on SSD and read only the "
+            "rows each token needs. Cuts memory (Qwen4-35B-A3B: ~32 GB -> "
+            "~20 GB, runs on 32 GB Macs) at a small decode-speed cost"
+        ),
+    )
+    serve_parser.add_argument(
         "--allow-unauthenticated-public",
         action="store_true",
         help="Explicitly allow network serving without an API key (e.g. an authenticated proxy)",
@@ -1632,7 +1712,8 @@ def _add_serve_parser(
             "nearest native level in the prompt, any other template gets "
             "the matching thinking-token cap. Use it for models whose "
             "template default is the most expensive level (GLM-5.3 renders "
-            "'Reasoning Effort: Max' unless told otherwise). Options: "
+            "'Reasoning Effort: Max' unless told otherwise). Some catalog "
+            "aliases set their own default. Options: "
             "none, minimal, low, medium, high, xhigh."
         ),
     )
@@ -2032,6 +2113,15 @@ def _add_bench_parser(
     ).completer = alias_completer
 
     _add_force_disk_check_arg(bench_parser)
+    bench_parser.add_argument(
+        "--no-preflight",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip the catalog memory admission check that runs before the "
+            "model download prompt."
+        ),
+    )
     # Disk-streaming MoE weight loading — same opt-in flags as `serve`,
     # see the `serve_parser` registration above for the full rationale.
     bench_parser.add_argument(
@@ -2450,6 +2540,14 @@ def _add_models_parser(
     # muscle-memory entry points, one underlying impl.
     models_parser = subparsers.add_parser("models", help="List available model aliases")
     models_parser.add_argument(
+        "--all",
+        action="store_true",
+        default=False,
+        help="Show the full catalog table. Without it, a terminal shows only "
+        "the recommended models that fit this Mac; piped output always "
+        "prints the full table.",
+    )
+    models_parser.add_argument(
         "--cached",
         action="store_true",
         default=False,
@@ -2485,7 +2583,7 @@ def _add_models_parser(
         choices=("text", "video-gen", "image-gen", "audio"),
         default=None,
         help="Show only models of this modality (text, audio, video-gen, "
-        "image-gen). Omit the flag to show the full catalog: the text chat "
+        "image-gen). With --all and no --modality, the full catalog: the text chat "
         "table plus every tagged section. Applies to the human "
         "available-models table; cannot be combined with --json or --cached.",
     )
@@ -2804,6 +2902,15 @@ def _add_chat_parser(
     ).completer = alias_completer
     _add_force_disk_check_arg(chat_parser)
     chat_parser.add_argument(
+        "--no-preflight",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip the catalog memory admission check that runs before the "
+            "model download prompt."
+        ),
+    )
+    chat_parser.add_argument(
         "--harness",
         action="store_true",
         help="Use the experimental persistent built-in chat harness",
@@ -3095,9 +3202,7 @@ def _add_doctor_parser(
     # Model-validation tiers (smoke/check/full/benchmark) moved to
     # ``rapid-mlx bench --tier ...`` as of v0.7.22.
     #
-    # The legacy positional ``tier`` plus ``--model``, ``--models``, and
-    # ``--update-baselines`` are intentionally retained (SUPPRESSed from
-    # --help) for one release so users hitting the old form
+    # Keep parsing the legacy tier and its flags so users hitting the old form
     # ``rapid-mlx doctor check --model qwen3.5-9b-4bit`` get the actionable
     # bench redirect from ``doctor_command`` instead of an argparse
     # ``unrecognized arguments`` wall. Codex review round 1 flagged this:
@@ -3136,7 +3241,13 @@ def _add_doctor_parser(
         action="store_true",
         help="Run opt-in dependency, DNS, and route probes (up to 75 seconds)",
     )
-    doctor_parser.add_argument(
+    doctor_mode = doctor_parser.add_mutually_exclusive_group()
+    doctor_mode.add_argument(
+        "--speed",
+        action="store_true",
+        help="Measure model speed and compare it with similar Macs",
+    )
+    doctor_mode.add_argument(
         "--fix",
         action="store_true",
         help=(
@@ -3166,6 +3277,7 @@ def _add_doctor_parser(
         "tools.optional",
         "agents",
         "service",
+        "speed",
         "deep",
     )
     doctor_parser.add_argument(
@@ -3182,13 +3294,12 @@ def _add_doctor_parser(
         metavar="SECTION",
         help="Skip this section ID (repeatable)",
     )
-    # Legacy compatibility shims — accepted-but-ignored so the redirect
-    # message in ``doctor_command`` can fire (see comment above).
     doctor_parser.add_argument(
         "--model",
-        default=None,
-        help=argparse.SUPPRESS,
+        metavar="ALIAS",
+        help="With --speed, choose the model to measure",
     )
+    # Legacy compatibility shims for the removed tiers.
     doctor_parser.add_argument(
         "--models",
         default=None,
@@ -3198,6 +3309,27 @@ def _add_doctor_parser(
         "--update-baselines",
         action="store_true",
         help=argparse.SUPPRESS,
+    )
+
+
+def _add_background_parser(
+    subparsers: "argparse._SubParsersAction[_PortContextArgumentParser]",
+) -> None:
+    """Register ``background`` (manage the agents --setup LaunchAgent)."""
+    background_parser = subparsers.add_parser(
+        "background", help="Manage the background API service"
+    )
+    background_subparsers = background_parser.add_subparsers(
+        dest="background_action", required=True
+    )
+    background_subparsers.add_parser(
+        "stop", help="Stop and remove the background LaunchAgent"
+    )
+    status_parser = background_subparsers.add_parser(
+        "status", help="Show whether the background service is installed and running"
+    )
+    status_parser.add_argument(
+        "--json", action="store_true", help="Print the status as JSON"
     )
 
 
@@ -3323,6 +3455,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_connect_parser(subparsers)
     _add_doctor_parser(subparsers)
     _add_telemetry_parser(subparsers)
+    _add_background_parser(subparsers)
     _add_feedback_parser(subparsers)
 
     # Share subcommand — expose a local serve behind a public rapidmlx.com URL.

@@ -244,6 +244,112 @@ def test_step_barrier_fires_off_chain_depth_at_b1(monkeypatch):
     assert events.count("next") == events.count("responses") == 64
 
 
+def _grow_active_memory(monkeypatch, scheduler, per_step):
+    """Report Metal active memory that grows ``per_step`` bytes per decode step
+    and drops back to the idle footprint when the barrier runs."""
+    state = {"active": 1000}
+    real_next = scheduler.batch_generator.next
+
+    def next_step():
+        state["active"] += per_step
+        return real_next()
+
+    scheduler.batch_generator.next = next_step
+    barrier = scheduler._materialize_active_recurrent_cache
+
+    def materialize():
+        state["active"] = 1000
+        return barrier()
+
+    monkeypatch.setattr(scheduler, "_materialize_active_recurrent_cache", materialize)
+    monkeypatch.setattr(
+        scheduler, "_current_metal_active_bytes", lambda: state["active"]
+    )
+    return state
+
+
+def test_step_barrier_fires_early_when_the_chain_holds_memory(monkeypatch):
+    """#6178: a single stream whose unmaterialized chain keeps 125 MB per
+    step reachable must not carry 64 steps of it. Once the growth passes the
+    byte budget the barrier fires at the every-8 floor."""
+    events = []
+    scheduler = _make_step_scheduler(monkeypatch, {"r0": object()}, events)
+    scheduler._recurrent_chain_base_bytes = 1000
+    state = _grow_active_memory(monkeypatch, scheduler, 125 * 1024 * 1024)
+
+    for _ in range(64):
+        scheduler.step()
+
+    assert events.count("barrier") == 8
+    assert scheduler._recurrent_chain_base_bytes == 1000
+    assert state["active"] == 1000
+
+
+def test_step_barrier_byte_trigger_waits_for_the_floor(monkeypatch):
+    """Growth past the budget in fewer than 8 steps still waits for the
+    every-8 floor: the barrier is never paid per token."""
+    events = []
+    scheduler = _make_step_scheduler(monkeypatch, {"r0": object()}, events)
+    scheduler._recurrent_chain_base_bytes = 1000
+    _grow_active_memory(monkeypatch, scheduler, 4 * 1024**3)
+
+    for _ in range(7):
+        scheduler.step()
+    assert events.count("barrier") == 0
+
+    scheduler.step()
+    assert events.count("barrier") == 1
+
+
+def test_step_barrier_keeps_the_wide_interval_when_bytes_stay_flat(monkeypatch):
+    """A chain that holds handles but not bytes keeps the 64-step interval,
+    and so does a chain with no baseline yet (before the first barrier)."""
+    for base in (1000, None):
+        events = []
+        scheduler = _make_step_scheduler(monkeypatch, {"r0": object()}, events)
+        scheduler._recurrent_chain_base_bytes = base
+        _grow_active_memory(monkeypatch, scheduler, 64 * 1024 if base else 4 * 1024**3)
+
+        for _ in range(63):
+            scheduler.step()
+        assert events.count("barrier") == 0
+
+        scheduler.step()
+        assert events.count("barrier") == 1
+        assert scheduler._recurrent_chain_base_bytes == 1000
+
+
+def test_step_barrier_byte_trigger_follows_a_fresh_request(monkeypatch):
+    """From idle the first step arms the barrier and records the baseline, so
+    the byte trigger is live for the rest of that request."""
+    events = []
+    scheduler = _make_step_scheduler(monkeypatch, {"r0": object()}, events)
+    scheduler._recurrent_prev_running = 0
+    _grow_active_memory(monkeypatch, scheduler, 125 * 1024 * 1024)
+
+    scheduler.step()
+    assert events.count("barrier") == 1
+    assert scheduler._recurrent_chain_base_bytes == 1000
+
+    for _ in range(8):
+        scheduler.step()
+    assert events.count("barrier") == 2
+
+
+def test_step_barrier_baseline_follows_memory_released_elsewhere(monkeypatch):
+    """Memory freed outside the chain lowers the baseline instead of hiding
+    the same amount of chain growth until the 64-step barrier."""
+    events = []
+    scheduler = _make_step_scheduler(monkeypatch, {"r0": object()}, events)
+    scheduler._recurrent_chain_base_bytes = 8 * 1024**3
+    _grow_active_memory(monkeypatch, scheduler, 125 * 1024 * 1024)
+
+    for _ in range(8):
+        scheduler.step()
+
+    assert events.count("barrier") == 1
+
+
 def test_step_barrier_fires_immediately_when_batch_grows(monkeypatch):
     """codex #1895: the barrier keys off live chain DEPTH, not the global
     step counter, so a deep B=1 chain materializes the moment concurrency
@@ -826,3 +932,63 @@ def test_materialize_with_empty_cache_resets_counter(monkeypatch):
         scheduler._recurrent_output_chain_batch
         is scheduler.batch_generator._generation_batch
     )
+
+
+def test_barrier_realizes_arrays_cache_padding_metadata(monkeypatch):
+    """GDN ``left_padding``/``lengths`` must ride the recurrent barrier.
+
+    ``ArraysCache.advance()`` rewrites both lazily every forward while
+    ``state`` omits them; on Qwen4 only the first GDN layer's copy feeds the
+    mask, so the rest grew one Metal buffer per layer per step until the
+    499000-buffer limit (ml-explore/mlx-lm#1845).
+    """
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache
+
+    first, second = ArraysCache(2), ArraysCache(2)
+    for layer in (first, second):
+        layer.cache = [mx.zeros((1, 2)), mx.zeros((1, 2))]
+        layer.left_padding = mx.array([3])
+        layer.lengths = mx.array([7])
+    scheduler = _scheduler_with([first, second])
+    evaluated = []
+    real_eval = mx.eval
+
+    def evaluate(values):
+        evaluated.append(values)
+        real_eval(values)
+
+    monkeypatch.setattr(scheduler_module.mx, "eval", evaluate)
+    for layer in (first, second):
+        layer.advance(1)
+    assert scheduler._materialize_active_recurrent_cache() == 2
+    flat = [v for v in evaluated[0] if isinstance(v, mx.array)]
+    for layer in (first, second):
+        assert any(v is layer.left_padding for v in flat)
+        assert any(v is layer.lengths for v in flat)
+    assert second.left_padding.item() == 2 and second.lengths.item() == 6
+
+
+def test_barrier_realizes_nested_cache_list_padding(monkeypatch):
+    """CacheList children (Falcon-H1 Mamba + KV) need the same coverage."""
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+    mamba = ArraysCache(2)
+    mamba.cache = [mx.zeros((1, 2)), mx.zeros((1, 2))]
+    mamba.left_padding = mx.array([3])
+    kv = KVCache()
+    kv.update_and_fetch(mx.zeros((1, 1, 1, 2)), mx.zeros((1, 1, 1, 2)))
+    layer = CacheList(mamba, kv)
+    scheduler = _scheduler_with([layer])
+    evaluated = []
+    real_eval = mx.eval
+
+    def evaluate(values):
+        evaluated.append(values)
+        real_eval(values)
+
+    monkeypatch.setattr(scheduler_module.mx, "eval", evaluate)
+    mamba.advance(1)
+    scheduler._materialize_active_recurrent_cache()
+    assert any(v is mamba.left_padding for v in evaluated[0] if isinstance(v, mx.array))

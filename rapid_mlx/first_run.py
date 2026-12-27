@@ -23,6 +23,7 @@ Design constraints (mirror ``rapid_mlx/telemetry/consent.py``):
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 # The starter model for a cold-cache first run. Deliberately NOT RAM-tiered:
@@ -269,3 +270,105 @@ def chat_agent_tip_text() -> str:
     return (
         "Tip: start a stable server with rapid-mlx serve <model>; then rapid-mlx agents"
     )
+
+
+# --------------------------------------------------------------------------
+# "Start here" hint for installs that have never started a model locally
+# --------------------------------------------------------------------------
+_STARTED_MODEL_MARKERS = (
+    "first_serve_success",
+    "serve_next_tip_shown",
+    "chat_agent_tip_shown",
+)
+
+
+def has_started_a_model() -> bool:
+    """Whether this install has ever started a model locally.
+
+    Checks durable local state under :func:`_state_dir` written when a local
+    ``serve``, ``chat``, or ``run`` session becomes ready. Fail-safe: any error
+    reading state is treated as started so callers stay silent.
+    """
+    try:
+        state_dir = _state_dir()
+        return any((state_dir / name).exists() for name in _STARTED_MODEL_MARKERS)
+    except Exception:
+        return True
+
+
+def start_here_hint(*, machine_readable: bool = False) -> str | None:
+    """Return the two-line first-run hint, or ``None`` when suppressed.
+
+    Suppressed when output is machine-readable, when stdout is not a terminal,
+    when :func:`has_started_a_model` is true, or on any error probing stdout or
+    local state.
+    """
+    if machine_readable:
+        return None
+    try:
+        if not sys.stdout.isatty():
+            return None
+    except Exception:
+        return None
+    if has_started_a_model():
+        return None
+    return (
+        "  New here? Start with:  rapid-mlx chat\n"
+        f"  It downloads a small starter model ({FIRST_RUN_MODEL_SIZE}) "
+        "and opens a chat."
+    )
+
+
+def offer_first_chat() -> None:
+    """Ask a new install, once, whether to start the starter chat now.
+
+    Called right after :func:`start_here_hint` is printed. Asks only in an
+    interactive terminal (the same policy as the bare command: both ends are
+    terminals, not ``TERM=dumb``, not CI) on an install that has never started
+    a model, and never again after the first ask, whatever the answer. Enter or
+    ``y`` runs ``rapid-mlx chat`` as a child process; anything else returns.
+    """
+    try:
+        from rapid_mlx.front_door import interactive_terminal
+
+        if not interactive_terminal() or has_started_a_model():
+            return
+        marker = _state_dir() / "first_chat_offered"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        with open(marker, "x"):
+            pass
+        answer = input("  Start a chat with the starter model now? [Y/n] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    except Exception:
+        return
+    if answer.strip().lower() in ("", "y", "yes"):
+        _run_chat_child()
+
+
+def _run_chat_child() -> None:
+    """Run ``rapid-mlx chat`` and wait for it; Ctrl+C belongs to the chat.
+
+    The terminal sends Ctrl+C to this process and the chat alike. The chat
+    uses it to cancel a reply and keep going, and shuts its own server down on
+    exit, so this process ignores the signal while it waits instead of taking
+    the chat down with it.
+    """
+    import signal
+    import subprocess
+
+    from .telemetry import state as telemetry_state
+
+    # ``--no-telemetry`` lives only in this process; the child needs it too.
+    opt_out = ["--no-telemetry"] if telemetry_state._cli_kill_switch_active else []
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "rapid_mlx", *opt_out, "chat"],
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        ).wait()
+    except OSError:
+        return
+    finally:
+        signal.signal(signal.SIGINT, previous)

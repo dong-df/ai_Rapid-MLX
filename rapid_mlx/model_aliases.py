@@ -24,10 +24,12 @@ import difflib
 import json
 import logging
 import os
+from collections.abc import Sequence
 from typing import cast
 
 from .engine_startup_errors import startup_failure_boundary
 from .model_profile import (
+    VALID_REASONING_EFFORTS,
     VIDEO_GENERATION_MODES,
     Modality,
     ModelProfile,
@@ -256,6 +258,7 @@ def _coerce(alias: str, value: object) -> AliasProfile:
             "supports_image_input",
             "tool_call_parser",
             "reasoning_parser",
+            "default_reasoning_effort",
             "chat_template_id",
             "is_hybrid",
             # r6-A R6-C1: pin the JSON-declared is_hybrid value so the
@@ -294,6 +297,8 @@ def _coerce(alias: str, value: object) -> AliasProfile:
             "ddtree_speculative_tokens",
             "ddtree_tree_budget",
             "min_memory_gb",
+            "ssd_offload_min_memory_gb",
+            "ssd_offload_resident_memory_gb",
             "resident_memory_gb",
             "enforce_min_memory",
             "vision_min_memory_gb",
@@ -656,6 +661,10 @@ def _coerce(alias: str, value: object) -> AliasProfile:
         return float(raw)
 
     min_memory_gb = _optional_positive_number("min_memory_gb")
+    ssd_offload_min_memory_gb = _optional_positive_number("ssd_offload_min_memory_gb")
+    ssd_offload_resident_memory_gb = _optional_positive_number(
+        "ssd_offload_resident_memory_gb"
+    )
     resident_memory_gb = _optional_positive_number("resident_memory_gb")
     vision_min_memory_gb = _optional_positive_number("vision_min_memory_gb")
     raw_sampling = value.get("recommended_sampling")
@@ -870,6 +879,16 @@ def _coerce(alias: str, value: object) -> AliasProfile:
             "or mtp_draft_model"
         )
 
+    default_reasoning_effort = value.get("default_reasoning_effort")
+    if "default_reasoning_effort" in value and (
+        not isinstance(default_reasoning_effort, str)
+        or default_reasoning_effort not in VALID_REASONING_EFFORTS
+    ):
+        raise ValueError(
+            f"alias {alias!r}: default_reasoning_effort must be one of "
+            f"{VALID_REASONING_EFFORTS}"
+        )
+
     chat_template_id = value.get("chat_template_id")
     if chat_template_id is not None:
         if not isinstance(chat_template_id, str):
@@ -915,6 +934,7 @@ def _coerce(alias: str, value: object) -> AliasProfile:
         is_text_only=is_text_only,
         tool_call_parser=value.get("tool_call_parser"),
         reasoning_parser=value.get("reasoning_parser"),
+        default_reasoning_effort=default_reasoning_effort,
         chat_template_id=chat_template_id,
         is_hybrid=_strict_bool("is_hybrid", False),
         is_hybrid_explicit=_strict_bool("is_hybrid_explicit", False),
@@ -950,6 +970,8 @@ def _coerce(alias: str, value: object) -> AliasProfile:
         pflash_keep_ratio=pflash_keep_ratio,
         turboquant_tier=turboquant_tier,
         min_memory_gb=min_memory_gb,
+        ssd_offload_min_memory_gb=ssd_offload_min_memory_gb,
+        ssd_offload_resident_memory_gb=ssd_offload_resident_memory_gb,
         resident_memory_gb=resident_memory_gb,
         enforce_min_memory=_strict_bool("enforce_min_memory", False),
         vision_min_memory_gb=vision_min_memory_gb,
@@ -1395,14 +1417,18 @@ def resolve_model(name: str, *, include_external_roots: bool = True) -> str:
             return name
         profile = _load().get(name)
         return profile.hf_path if profile is not None else _imported_or(name)
+    from .models.deepseek_v41_native.artifacts_1214 import is_flash_1214
+
     if "/" in name:
         profile = _profile_for_hf_path(name)
         repo_name = profile.hf_path if profile is not None else name
-        if not _managed_hub_model_is_runnable(repo_name):
+        if not is_flash_1214(repo_name) and not _managed_hub_model_is_runnable(
+            repo_name
+        ):
             if external := _resolve_external_model_path(repo_name):
                 return external
         return repo_name
-    if _managed_hub_model_is_runnable(name):
+    if is_flash_1214(name) or _managed_hub_model_is_runnable(name):
         profile = _load().get(name)
         return profile.hf_path if profile is not None else name
     if external := _resolve_external_model_path(name):
@@ -1516,10 +1542,7 @@ def _resolve_external_model_path(
             if parts is None:
                 continue
             candidate = os.path.realpath(os.path.join(root, *parts))
-            try:
-                if os.path.commonpath((root, candidate)) != root:
-                    continue
-            except ValueError:
+            if not _external_model_path_is_contained(candidate, (root,)):
                 continue
             if os.path.isdir(candidate):
                 try:
@@ -1532,21 +1555,24 @@ def _resolve_external_model_path(
     return None
 
 
+def _external_model_path_is_contained(
+    path: str | os.PathLike[str], canonical_roots: Sequence[str]
+) -> bool:
+    """Check the resolved path against the canonical trusted roots."""
+    target = os.path.realpath(path)
+    for root in canonical_roots:
+        try:
+            if os.path.commonpath((root, target)) == root:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def _external_model_tree_is_contained(directory: str, roots: list[str]) -> bool:
     """Require a readable tree whose links stay in explicitly trusted roots."""
     canonical_roots = [os.path.realpath(root) for root in roots]
-
-    def contained(path: str) -> bool:
-        target = os.path.realpath(path)
-        for root in canonical_roots:
-            try:
-                if os.path.commonpath((root, target)) == root:
-                    return True
-            except (OSError, ValueError):
-                continue
-        return False
-
-    if not contained(directory):
+    if not _external_model_path_is_contained(directory, canonical_roots):
         return False
     try:
 
@@ -1558,7 +1584,9 @@ def _external_model_tree_is_contained(directory: str, roots: list[str]) -> bool:
         ):
             for name in (*directories, *files):
                 path = os.path.join(current, name)
-                if os.path.islink(path) and not contained(path):
+                if os.path.islink(path) and not _external_model_path_is_contained(
+                    path, canonical_roots
+                ):
                     return False
     except OSError:
         return False
@@ -1794,6 +1822,23 @@ def _letters_only_prefix(name: str) -> str:
         else:
             break
     return "".join(out)
+
+
+def alias_ignoring_case(name: object) -> str | None:
+    """Return the one alias that equals ``name`` except for letter case.
+
+    Aliases are lowercase, but people type the casing they saw on a model card
+    (``Qwen4-35B``). ``None`` when ``name`` already is an alias, is a path or a
+    repository id, or matches no alias or more than one.
+    """
+    if not isinstance(name, str) or "/" in name or os.sep in name:
+        return None
+    aliases = list_aliases()
+    if name in aliases:
+        return None
+    folded = name.strip().casefold()
+    matches = [alias for alias in aliases if alias.casefold() == folded]
+    return matches[0] if len(matches) == 1 else None
 
 
 def suggest_similar(name: str, n: int = 3, cutoff: float = 0.5) -> list[str]:

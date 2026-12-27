@@ -148,7 +148,9 @@ struct ToolUseCapabilityCatalogCoverageTests {
         // covered the family, so no ``ToolUseCapability`` KnownFamily
         // row exists and these resolve to .unknown by design. Promote
         // to .known only with first-hand bench evidence.
+        "lfm3-1.7b-4bit": .unknown,
         "lfm3-1.7b-8bit": .unknown,
+        "lfm3-vl-2b-4bit": .unknown,
         "lfm3-vl-2b-8bit": .unknown,
         "lfm2.5-1b-4bit": .unknown,
         "lfm2.5-8b-a1b-4bit": .unknown,
@@ -156,6 +158,7 @@ struct ToolUseCapabilityCatalogCoverageTests {
         // This exact quant has CLI qualification; desktop tool confidence
         // remains conservative until its product-path bench is complete.
         "ornith-1.5-122b-a10b-4bit": .unknown,
+        "muse-glimmer-1.5-30b-4bit": .unknown,
         // Hy3 preview — tool + reasoning parser landed engine-side
         // (rapid-mlx #1070/#1072), Ultra-only integration matrix; not
         // yet benched by the desktop loop → .unknown until covered.
@@ -455,6 +458,7 @@ struct ToolUseCapabilityCatalogCoverageTests {
         ("random-alias-xyz", ToolUseConfidence.unknown),
         // A new Ornith quant does not inherit the exact-known bf16 verdicts.
         ("ornith-1.5-122b-a10b-4bit", ToolUseConfidence.unknown),
+        ("muse-glimmer-1.5-30b-4bit", ToolUseConfidence.unknown),
         // Just a number — must not crash.
         ("9b", ToolUseConfidence.unknown),
         // Verified family root without trailing ``-`` or size suffix.

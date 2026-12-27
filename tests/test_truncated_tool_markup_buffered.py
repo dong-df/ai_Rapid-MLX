@@ -709,6 +709,16 @@ def test_streaming_unchanged_against_base():
                                 # test_undeclared_tool_passthrough.py pins
                                 # streaming names, arguments, and stop reasons.
                                 "extract_tool_calls_streaming",
+                                # Only passes the names of string parameters on
+                                # to _parse_function_body; see below.
+                                "_try_consume_at",
+                                # Raw string values stream up to the first
+                                # markup; test_qwen3coder_raw_value_streaming
+                                # pins the fragments and the final arguments.
+                                "_open_raw_param",
+                                "_raw_stream_increment",
+                                "_raw_string_fragment",
+                                "_raw_safe_end",
                             }
                         )
                     ]
@@ -747,15 +757,27 @@ def test_streaming_unchanged_against_base():
                         # #5692 accepts integral floats for integer params;
                         # test_qwen3coder_integer_decimal_5692 pins its output.
                         "_convert_param_value",
+                        # Untyped XML values keep the text of a parameter that
+                        # was declared as a string;
+                        # test_string_parameter_keeps_the_text_the_model_wrote
+                        # pins whole and streamed output.
+                        "_parse_function_body",
                     }
                 )
-                # #5692's exact decimal parsing adds this import and constant.
-                and not (isinstance(node, ast.ImportFrom) and node.module == "decimal")
+                # #5692's exact decimal parsing adds this import and constant;
+                # raw value streaming adds the ``_RAW_*`` markup constants.
+                and not (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module in {"decimal", "abstract_tool_parser"}
+                )
                 and not (
                     isinstance(node, ast.Assign)
                     and any(
                         isinstance(target, ast.Name)
-                        and target.id == "_MAX_INTEGER_EXPONENT"
+                        and (
+                            target.id == "_MAX_INTEGER_EXPONENT"
+                            or target.id.startswith("_RAW_")
+                        )
                         for target in node.targets
                     )
                 )

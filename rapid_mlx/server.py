@@ -953,6 +953,9 @@ async def lifespan(app: FastAPI):
             if detail := startup_error_lines(_start_exc, _model_alias or _model_path):
                 print(f"  Cause: {detail[0]}", file=sys.stderr)
                 print(f"  Next step: {detail[1]}", file=sys.stderr)
+                from rapid_mlx.local_serve_diagnostics import note_startup_lines_shown
+
+                note_startup_lines_shown()
                 from rapid_mlx._uvicorn import suppress_next_lifespan_traceback
 
                 suppress_next_lifespan_traceback(_start_exc)
@@ -2070,27 +2073,32 @@ from .middleware.auth import (
 install_exception_handlers(app)
 
 
-def _detect_native_tool_support() -> bool:
+def _detect_native_tool_support(parser_name: str | None = None) -> bool:
     """
     Detect if the active tool parser supports native tool format.
 
     Native format means role="tool" messages and tool_calls fields
     are preserved instead of being converted to text.
 
+    ``parser_name`` is the model's own parser when it declares one (a
+    runtime-loaded catalog model). Without it the server-wide parser applies.
+
     Returns:
         True if native format should be preserved
     """
     cfg = get_config()
-    if not cfg.enable_auto_tool_choice or not cfg.tool_call_parser:
-        return False
+    if parser_name is None:
+        if not cfg.enable_auto_tool_choice or not cfg.tool_call_parser:
+            return False
+        parser_name = cfg.tool_call_parser
 
     try:
-        parser_cls = ToolParserManager.get_tool_parser(cfg.tool_call_parser)
+        parser_cls = ToolParserManager.get_tool_parser(parser_name)
         return parser_cls.supports_native_format()
     except KeyError:
         # Parser not found - this is a configuration error, log as error
         logger.error(
-            f"Tool parser '{cfg.tool_call_parser}' not found. "
+            f"Tool parser '{parser_name}' not found. "
             f"Available parsers: {ToolParserManager.list_registered()}"
         )
         return False
@@ -2098,6 +2106,22 @@ def _detect_native_tool_support() -> bool:
         # Unexpected error during detection
         logger.warning(f"Failed to detect native tool support: {e}")
         return False
+
+
+def _apply_native_tool_format(engine, parser_name: str | None = None) -> bool:
+    """Set ``engine.preserve_native_tool_format`` from the active tool parser.
+
+    Shared by primary startup (``load_model``) and runtime residency loads
+    (``_load_dynamic_resident_model``). Without it an engine keeps the
+    ``BaseEngine`` default (False) and ``role="tool"`` / ``tool_calls`` history
+    is flattened to ``[Calling tool: ...]`` text, which the model then imitates
+    instead of emitting its native tool-call wire format (#225).
+
+    Returns:
+        True if native tool format is preserved for this engine.
+    """
+    engine.preserve_native_tool_format = _detect_native_tool_support(parser_name)
+    return engine.preserve_native_tool_format
 
 
 def load_embedding_model(
@@ -2358,6 +2382,7 @@ def _prefetch_routing_metadata(model_name: str) -> str:
             allow_patterns=[
                 f"{prefix}config.json",
                 f"{prefix}model.safetensors.index.json",
+                f"{prefix}loop_adapter_mlx.json",
             ],
         )
     except Exception as exc:  # noqa: BLE001 - mirror owns recovery, as above
@@ -2604,7 +2629,11 @@ def _resolve_serving_checkpoint(
         vision_min_memory_gb=(
             profile.vision_min_memory_gb if profile is not None else None
         ),
-        requested_spec_decode=requested_spec_decode,
+        requested_spec_decode=(
+            "none"
+            if profile is not None and profile.is_text_only
+            else requested_spec_decode
+        ),
     )
     return _ServingCheckpoint(
         model_path=model_path,
@@ -2626,6 +2655,9 @@ def load_model(
     prefill_step_size: int | None = None,
     *,
     adapter_path: str | None = None,
+    loop: tuple[int, str | None] | None = None,
+    allow_bundled_loop: bool = True,
+    loop_adaptive: bool | None = None,
     served_model_name: str | None = None,
     mtp: bool = False,
     max_tokens_is_explicit: bool | None = None,
@@ -2817,6 +2849,10 @@ def load_model(
         if scheduler_config is not None
         else "none"
     )
+    if requested_spec_decode in (None, "none") and getattr(
+        scheduler_config, "enable_suffix_decoding", False
+    ):
+        requested_spec_decode = "suffix"
     if force_mllm and requested_spec_decode not in (None, "none"):
         raise ValueError(
             "force_mllm is mutually exclusive with speculative decoding "
@@ -3157,6 +3193,110 @@ def load_model(
     # already-resolved alias profile so the same call (alias-name or
     # full HF path) lands on the right lane without re-resolving.
     _profile_modality = _profile.modality if _profile is not None else "text"
+    if loop is None and allow_bundled_loop and _profile_modality == "text":
+        import json
+
+        from .models.qwen4_loop import (
+            BUNDLED_ADAPTER_WEIGHTS,
+            LOOP_MODEL_TYPES,
+            read_bundled_loop_passes,
+        )
+
+        is_user_local_dir = Path(model_name).expanduser().is_dir()
+        bundled_passes = read_bundled_loop_passes(
+            _engine_model_path, require_weights=is_user_local_dir
+        )
+        if bundled_passes is not None:
+            cfg_path = Path(_engine_model_path).expanduser() / "config.json"
+            bundled_model_type = None
+            if cfg_path.is_file():
+                try:
+                    bundled_model_type = json.loads(cfg_path.read_text()).get(
+                        "model_type"
+                    )
+                except (OSError, ValueError):
+                    bundled_model_type = None
+            if bundled_model_type in LOOP_MODEL_TYPES:
+                if (
+                    force_mllm
+                    or force_spec_decode
+                    or mtp
+                    or (
+                        scheduler_config is not None
+                        and (
+                            getattr(scheduler_config, "spec_decode", "none")
+                            not in (None, "none")
+                            or getattr(
+                                scheduler_config, "enable_suffix_decoding", False
+                            )
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "--loop requires text-only serving without speculative decoding"
+                    )
+                bundled_source = (
+                    _engine_model_path
+                    if (
+                        Path(_engine_model_path).expanduser() / BUNDLED_ADAPTER_WEIGHTS
+                    ).is_file()
+                    else (effective_model_alias or model_name)
+                )
+                loop = (bundled_passes, bundled_source)
+                _effective_force_text = True
+                no_spec_decode = True
+                logger.info(
+                    "Auto-enabled bundled Qwen4 loop adapter (%d passes) from %s",
+                    bundled_passes,
+                    bundled_source,
+                )
+    if loop is not None:
+        if _profile_modality != "text" or not _effective_force_text:
+            raise ValueError("--loop requires the qwen4_exp text lane")
+        from .runtime.effective_config import (
+            EffectiveRuntimeConfig,
+            EffectiveRuntimeValue,
+            RuntimeField,
+            RuntimeReasonCode,
+            RuntimeTraceAction,
+            RuntimeTraceEntry,
+            RuntimeValueSource,
+        )
+
+        if scheduler_config is not None:
+            scheduler_config.enable_prefix_cache = False
+            scheduler_config.use_paged_cache = False
+        _prefix_entry = effective_runtime_config.get(RuntimeField.ENABLE_PREFIX_CACHE)
+        if _prefix_entry.value is not False:
+            _fallback_trace = (
+                *_prefix_entry.trace,
+                RuntimeTraceEntry(
+                    value=False,
+                    source=RuntimeValueSource.COMPATIBILITY,
+                    source_id="model:qwen4-loop-compatibility",
+                    reason_code=RuntimeReasonCode.COMPATIBILITY_FALLBACK,
+                    action=RuntimeTraceAction.FALLBACK,
+                ),
+            )
+            effective_runtime_config = EffectiveRuntimeConfig(
+                fields=tuple(
+                    EffectiveRuntimeValue(
+                        field=RuntimeField.ENABLE_PREFIX_CACHE,
+                        value=False,
+                        source=RuntimeValueSource.COMPATIBILITY,
+                        source_id="model:qwen4-loop-compatibility",
+                        reason_code=RuntimeReasonCode.COMPATIBILITY_FALLBACK,
+                        trace=_fallback_trace,
+                    )
+                    if item.field is RuntimeField.ENABLE_PREFIX_CACHE
+                    else item
+                    for item in effective_runtime_config.fields
+                )
+            )
+    if loop is None and loop_adaptive is not None:
+        raise ValueError(
+            "--loop-adaptive/--no-loop-adaptive requires --loop or a bundled loop adapter"
+        )
     if adapter is not None:
         if _profile_modality != "text":
             raise ValueError(
@@ -3232,7 +3372,14 @@ def load_model(
         )
         _engine = BatchedEngine(
             **({"adapter_path": adapter.path} if adapter is not None else {}),
+            **({"loop": loop} if loop is not None else {}),
+            **(
+                {"loop_adaptive": loop_adaptive}
+                if loop is not None and loop_adaptive is not None
+                else {}
+            ),
             model_name=_engine_model_path,
+            prefix_cache_model_name=_model_path or model_name,
             profile_name=effective_model_alias,
             chat_template_id=(
                 _profile.chat_template_id if _profile is not None else None
@@ -3334,8 +3481,7 @@ def load_model(
             pass
 
     # Set native tool format support on the engine (thread-safe via instance property)
-    _engine.preserve_native_tool_format = _detect_native_tool_support()
-    if _engine.preserve_native_tool_format:
+    if _apply_native_tool_format(_engine):
         logger.info(f"Native tool format enabled for parser: {_tool_call_parser}")
 
     # Set up tool logits bias processor factory (jump-forward decoding)
@@ -3553,6 +3699,7 @@ async def _load_dynamic_resident_model(
 
         engine = BatchedEngine(
             model_name=load_path,
+            prefix_cache_model_name=resolved_path,
             profile_name=model_name if model_name != load_path else None,
             chat_template_id=(
                 profile.chat_template_id if profile is not None else None
@@ -3563,6 +3710,16 @@ async def _load_dynamic_resident_model(
             scheduler_config=SchedulerConfig(**scheduler_kwargs),
         )
         await engine.start()
+        # Same as primary startup: without this the engine keeps the
+        # ``BaseEngine`` default (False) and tool history is flattened to
+        # ``[Calling tool: ...]`` text that the model then imitates.
+        # A catalog model declares its own parser, and its chat template is
+        # the one that has to render the history: a primary with a native
+        # parser must not switch this on for a resident whose template drops
+        # native tool messages (LFM), or that model loses its tool history.
+        own_parser = profile.tool_call_parser if profile is not None else None
+        if _apply_native_tool_format(engine, own_parser):
+            logger.info("Native tool format enabled for resident model %s", model_name)
         try:
             with startup_failure_boundary("warmup"):
                 engine.generate_warmup()

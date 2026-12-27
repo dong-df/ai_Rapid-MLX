@@ -187,6 +187,30 @@ def test_chat_no_model_defaults_to_first_run_starter(hub_online_env):
     assert args._model_was_explicit is False
 
 
+@pytest.mark.parametrize(
+    ("argv", "alias_line_expected"),
+    [
+        (["rapid-mlx", "chat", "--base-url", "http://127.0.0.1:18711"], False),
+        (["rapid-mlx", "chat", "--port", "18711"], False),
+        (["rapid-mlx", "chat"], True),
+        (
+            ["rapid-mlx", "chat", "smollm3-3b-4bit", "--port", "18711"],
+            True,
+        ),
+    ],
+)
+def test_attach_without_model_does_not_announce_starter_alias(
+    argv, alias_line_expected, capsys
+):
+    """Attaching to a running server must not name a model it never uses."""
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(cli, "chat_command"),
+    ):
+        cli.main()
+    assert ("Alias: " in capsys.readouterr().out) is alias_line_expected
+
+
 def test_chat_with_alias_overrides_default():
     """`rapid-mlx chat <alias>` uses the user-supplied alias, not the default."""
     captured: list = []
@@ -676,9 +700,7 @@ def test_chat_command_repl_multi_turn(monkeypatch, capsys):
         ns.base_url = f"http://127.0.0.1:{port}"
         ns.port = None
         ns.system = None
-        ns.think = (
-            True  # request the server-default behavior — no enable_thinking field sent
-        )
+        ns.think = True  # explicit opt-in — enable_thinking: true is sent
         ns.max_tokens = 50
         ns.temperature = 0.0
         ns.ready_timeout = 5
@@ -830,10 +852,11 @@ def test_chat_command_default_thinking_off_sends_enable_thinking_false(
     assert "ok" in output
 
 
-def test_chat_command_explicit_think_omits_enable_thinking_field(monkeypatch):
-    """``--think`` opts back into reasoning mode. We omit the
-    ``enable_thinking`` field entirely so the server falls back to its
-    own default (which is True on Qwen3-family templates)."""
+def test_chat_command_explicit_think_sends_enable_thinking_true(monkeypatch):
+    """``--think`` opts back into reasoning mode. The request must carry
+    an explicit ``enable_thinking: true``: with the field omitted the server
+    sees no thinking preference on a plain chat turn and disables reasoning
+    itself, which made the flag a no-op."""
     canned = [_delta("ok")]
     with _fake_server(canned) as (port, payloads):
         inputs = iter(["q", "exit"])
@@ -849,7 +872,7 @@ def test_chat_command_explicit_think_omits_enable_thinking_field(monkeypatch):
         ns.response_timeout = 5
         ns.model = "qwen3.5-4b-4bit"
         cli.chat_command(ns)
-    assert "enable_thinking" not in payloads[0]
+    assert payloads[0].get("enable_thinking") is True
 
 
 def test_chat_subcommand_accepts_legacy_no_think_flag():
@@ -1957,6 +1980,7 @@ def test_chat_command_forwards_cache_policies_and_log_target(monkeypatch, capsys
         ns.force_disk_check = True
         ns.disable_disk_caches = True
         ns.disable_model_downloads = True
+        ns.no_preflight = True
         ns.log_file = "/dev/null"
         cli.chat_command(ns)
 
@@ -1964,6 +1988,7 @@ def test_chat_command_forwards_cache_policies_and_log_target(monkeypatch, capsys
     assert spawn_kwargs["force_disk_check"] is True
     assert spawn_kwargs["disable_disk_caches"] is True
     assert spawn_kwargs["disable_model_downloads"] is True
+    assert spawn_kwargs["no_preflight"] is True
     assert spawn_kwargs["log_target"] == "/dev/null"
     assert "log: discarded (/dev/null)" in capsys.readouterr().out
 
@@ -2035,6 +2060,64 @@ def test_chat_model_switch_refuses_draft_before_download(monkeypatch, capsys):
 
     output = capsys.readouterr().out
     assert "draft checkpoint" in output
+    assert "previous server still running" in output
+    assert downloaded == ["mlx-community/Qwen3.5-4B-4bit"]
+    assert len(spawned) == 1
+
+
+def test_chat_model_switch_to_flash_1214_declined_keeps_server(monkeypatch, capsys):
+    """Declining the Flash 1214 download inside chat must not download
+    anything or replace the running server."""
+    spawned: list[object] = []
+    downloaded: list[str] = []
+
+    class _FakeProc:
+        _rapid_mlx_log = None
+        _rapid_mlx_log_path = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def _fake_spawn(
+        model, log_path, served_name=None, *, register_in=None, log_handle=None
+    ):
+        proc = _FakeProc()
+        spawned.append(proc)
+        if register_in is not None:
+            register_in.append(proc)
+        if log_handle is not None:
+            log_handle.release()
+        return proc, f"http://127.0.0.1:{port}"
+
+    monkeypatch.setattr(cli, "_spawn_chat_server", _fake_spawn)
+    monkeypatch.setattr(
+        cli,
+        "_ensure_model_downloaded",
+        lambda model, *, auto_mtp=True: downloaded.append(model),
+    )
+    monkeypatch.setattr(cli, "_wait_for_chat_server", lambda *_a, **_kw: True)
+    monkeypatch.setattr(cli, "_admit_flash_1214_switch", lambda: False)
+
+    with _fake_server([_delta("ack")]) as (fake_port, _payloads):
+        port = fake_port
+        inputs = iter(["/model deepseek-v41-flash-1214", "exit"])
+        monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+        ns = _ns_for_chat(fake_port, model="mlx-community/Qwen3.5-4B-4bit")
+        ns.base_url = None
+        ns.port = None
+        cli.chat_command(ns)
+
+    output = capsys.readouterr().out
+    assert "Model switch cancelled" in output
     assert "previous server still running" in output
     assert downloaded == ["mlx-community/Qwen3.5-4B-4bit"]
     assert len(spawned) == 1

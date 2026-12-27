@@ -82,6 +82,7 @@
    "choices_help": {
     "agents": "List, configure, and test agent integrations",
     "alias": "Manage user-owned model aliases",
+    "background": "Manage the background API service",
     "bench": "Run benchmark",
     "benchmark": "Run or inspect reproducible local benchmarks",
     "chat": "Interactive chat REPL with a model",
@@ -578,6 +579,168 @@
      "mutually_exclusive": [],
      "prog": "rapid-mlx alias"
     },
+    "background": {
+     "actions": [
+      {
+       "class": "argparse._HelpAction",
+       "completer": null,
+       "const": null,
+       "default": "==SUPPRESS==",
+       "dest": "help",
+       "help": "show this help message and exit",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "-h",
+        "--help"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "choices_help": {
+        "status": "Show whether the background service is installed and running",
+        "stop": "Stop and remove the background LaunchAgent"
+       },
+       "class": "argparse._SubParsersAction",
+       "completer": null,
+       "const": null,
+       "default": null,
+       "dest": "background_action",
+       "help": null,
+       "metavar": null,
+       "nargs": "A...",
+       "option_strings": [],
+       "subcommands": {
+        "status": {
+         "actions": [
+          {
+           "class": "argparse._HelpAction",
+           "completer": null,
+           "const": null,
+           "default": "==SUPPRESS==",
+           "dest": "help",
+           "help": "show this help message and exit",
+           "metavar": null,
+           "nargs": 0,
+           "option_strings": [
+            "-h",
+            "--help"
+           ],
+           "required": false,
+           "type": null
+          },
+          {
+           "class": "argparse._StoreTrueAction",
+           "completer": null,
+           "const": true,
+           "default": false,
+           "dest": "json",
+           "help": "Print the status as JSON",
+           "metavar": null,
+           "nargs": 0,
+           "option_strings": [
+            "--json"
+           ],
+           "required": false,
+           "type": null
+          }
+         ],
+         "allow_abbrev": true,
+         "class": "rapid_mlx.cli_parser._PortContextArgumentParser",
+         "defaults": {},
+         "description": null,
+         "epilog": null,
+         "formatter_class": "argparse.HelpFormatter",
+         "groups": [
+          {
+           "description": null,
+           "dests": [],
+           "title": "positional arguments"
+          },
+          {
+           "description": null,
+           "dests": [
+            "help",
+            "json"
+           ],
+           "title": "options"
+          }
+         ],
+         "mutually_exclusive": [],
+         "prog": "rapid-mlx background status"
+        },
+        "stop": {
+         "actions": [
+          {
+           "class": "argparse._HelpAction",
+           "completer": null,
+           "const": null,
+           "default": "==SUPPRESS==",
+           "dest": "help",
+           "help": "show this help message and exit",
+           "metavar": null,
+           "nargs": 0,
+           "option_strings": [
+            "-h",
+            "--help"
+           ],
+           "required": false,
+           "type": null
+          }
+         ],
+         "allow_abbrev": true,
+         "class": "rapid_mlx.cli_parser._PortContextArgumentParser",
+         "defaults": {},
+         "description": null,
+         "epilog": null,
+         "formatter_class": "argparse.HelpFormatter",
+         "groups": [
+          {
+           "description": null,
+           "dests": [],
+           "title": "positional arguments"
+          },
+          {
+           "description": null,
+           "dests": [
+            "help"
+           ],
+           "title": "options"
+          }
+         ],
+         "mutually_exclusive": [],
+         "prog": "rapid-mlx background stop"
+        }
+       },
+       "type": null
+      }
+     ],
+     "allow_abbrev": true,
+     "class": "rapid_mlx.cli_parser._PortContextArgumentParser",
+     "defaults": {},
+     "description": null,
+     "epilog": null,
+     "formatter_class": "argparse.HelpFormatter",
+     "groups": [
+      {
+       "description": null,
+       "dests": [
+        "background_action"
+       ],
+       "title": "positional arguments"
+      },
+      {
+       "description": null,
+       "dests": [
+        "help"
+       ],
+       "title": "options"
+      }
+     ],
+     "mutually_exclusive": [],
+     "prog": "rapid-mlx background"
+    },
     "bench": {
      "actions": [
       {
@@ -619,6 +782,21 @@
        "nargs": 0,
        "option_strings": [
         "--force-disk-check"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse._StoreTrueAction",
+       "completer": null,
+       "const": true,
+       "default": false,
+       "dest": "no_preflight",
+       "help": "Skip the catalog memory admission check that runs before the model download prompt.",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--no-preflight"
        ],
        "required": false,
        "type": null
@@ -1281,6 +1459,7 @@
        "dests": [
         "help",
         "force_disk_check",
+        "no_preflight",
         "disk_stream",
         "disk_stream_cache_gb",
         "num_prompts",
@@ -2319,6 +2498,21 @@
        "completer": null,
        "const": true,
        "default": false,
+       "dest": "no_preflight",
+       "help": "Skip the catalog memory admission check that runs before the model download prompt.",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--no-preflight"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse._StoreTrueAction",
+       "completer": null,
+       "const": true,
+       "default": false,
        "dest": "harness",
        "help": "Use the experimental persistent built-in chat harness",
        "metavar": null,
@@ -2595,7 +2789,7 @@
        "const": true,
        "default": false,
        "dest": "disable_disk_caches",
-       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
+       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no text or vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
        "metavar": null,
        "nargs": 0,
        "option_strings": [
@@ -2654,6 +2848,7 @@
        "dests": [
         "help",
         "force_disk_check",
+        "no_preflight",
         "harness",
         "approvals",
         "action_tools",
@@ -2992,6 +3187,21 @@
        "completer": null,
        "const": true,
        "default": false,
+       "dest": "speed",
+       "help": "Measure model speed and compare it with similar Macs",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--speed"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse._StoreTrueAction",
+       "completer": null,
+       "const": true,
+       "default": false,
        "dest": "fix",
        "help": "Plan and apply only verified repairs (bounded stages may total up to 3 minutes)",
        "metavar": null,
@@ -3045,6 +3255,7 @@
         "tools.optional",
         "agents",
         "service",
+        "speed",
         "deep"
        ],
        "class": "argparse._AppendAction",
@@ -3074,6 +3285,7 @@
         "tools.optional",
         "agents",
         "service",
+        "speed",
         "deep"
        ],
        "class": "argparse._AppendAction",
@@ -3096,8 +3308,8 @@
        "const": null,
        "default": null,
        "dest": "model",
-       "help": "==SUPPRESS==",
-       "metavar": null,
+       "help": "With --speed, choose the model to measure",
+       "metavar": "ALIAS",
        "nargs": null,
        "option_strings": [
         "--model"
@@ -3158,6 +3370,7 @@
         "json",
         "summary",
         "deep",
+        "speed",
         "fix",
         "dry_run",
         "yes",
@@ -3176,6 +3389,13 @@
         "verbose",
         "json",
         "summary"
+       ],
+       "required": false
+      },
+      {
+       "dests": [
+        "speed",
+        "fix"
        ],
        "required": false
       }
@@ -4477,6 +4697,21 @@
        "completer": null,
        "const": true,
        "default": false,
+       "dest": "all",
+       "help": "Show the full catalog table. Without it, a terminal shows only the recommended models that fit this Mac; piped output always prints the full table.",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--all"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse._StoreTrueAction",
+       "completer": null,
+       "const": true,
+       "default": false,
        "dest": "cached",
        "help": "Only list models that are downloaded to the local HuggingFace cache (alias, HF repo, size on disk, last modified).",
        "metavar": null,
@@ -4544,7 +4779,7 @@
        "const": null,
        "default": null,
        "dest": "modality",
-       "help": "Show only models of this modality (text, audio, video-gen, image-gen). Omit the flag to show the full catalog: the text chat table plus every tagged section. Applies to the human available-models table; cannot be combined with --json or --cached.",
+       "help": "Show only models of this modality (text, audio, video-gen, image-gen). With --all and no --modality, the full catalog: the text chat table plus every tagged section. Applies to the human available-models table; cannot be combined with --json or --cached.",
        "metavar": null,
        "nargs": null,
        "option_strings": [
@@ -4570,6 +4805,7 @@
        "description": null,
        "dests": [
         "help",
+        "all",
         "cached",
         "inspect_local",
         "json",
@@ -5029,6 +5265,21 @@
        "completer": null,
        "const": true,
        "default": false,
+       "dest": "no_preflight",
+       "help": "Skip the catalog memory admission check that runs before the model download prompt.",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--no-preflight"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse._StoreTrueAction",
+       "completer": null,
+       "const": true,
+       "default": false,
        "dest": "harness",
        "help": "Use the experimental persistent built-in chat harness",
        "metavar": null,
@@ -5305,7 +5556,7 @@
        "const": true,
        "default": false,
        "dest": "disable_disk_caches",
-       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
+       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no text or vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
        "metavar": null,
        "nargs": 0,
        "option_strings": [
@@ -5364,6 +5615,7 @@
        "dests": [
         "help",
         "force_disk_check",
+        "no_preflight",
         "harness",
         "approvals",
         "action_tools",
@@ -5421,6 +5673,52 @@
        "nargs": "?",
        "option_strings": [],
        "type": "builtins.str"
+      },
+      {
+       "class": "argparse._StoreAction",
+       "completer": null,
+       "const": null,
+       "default": null,
+       "dest": "loop",
+       "help": "Qwen4-Exp core passes (1 disables looping, including any bundled loop adapter). Disables speculative decoding and prefix reuse when active.",
+       "metavar": null,
+       "nargs": null,
+       "option_strings": [
+        "--loop"
+       ],
+       "required": false,
+       "type": "builtins.int"
+      },
+      {
+       "class": "argparse._StoreAction",
+       "completer": null,
+       "const": null,
+       "default": null,
+       "dest": "loop_adapter",
+       "help": "Loop adapter directory or HF repo[:subdir] (default: MLX pack for the selected pass count).",
+       "metavar": null,
+       "nargs": null,
+       "option_strings": [
+        "--loop-adapter"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse.BooleanOptionalAction",
+       "completer": null,
+       "const": null,
+       "default": null,
+       "dest": "loop_adaptive",
+       "help": "Enable or disable 4-stream HC syndrome adaptive early-exit when serving a Qwen4 loop adapter (default: follow adapter manifest).",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--loop-adaptive",
+        "--no-loop-adaptive"
+       ],
+       "required": false,
+       "type": null
       },
       {
        "class": "argparse._StoreTrueAction",
@@ -5890,7 +6188,7 @@
        "const": true,
        "default": false,
        "dest": "disable_disk_caches",
-       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
+       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no text or vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
        "metavar": null,
        "nargs": 0,
        "option_strings": [
@@ -5928,6 +6226,21 @@
        ],
        "required": false,
        "type": "builtins.int"
+      },
+      {
+       "class": "argparse._StoreAction",
+       "completer": null,
+       "const": null,
+       "default": null,
+       "dest": "prefix_cache_disk_gb",
+       "help": "Disk space in GiB for conversations that no longer fit in memory, so that returning to one does not read it again. Counts what models that are not running left there (default: up to 20, at most half of the free space; 0 turns it off). Text lane only: add --no-mllm for a model with vision. Overruled by --disable-disk-caches.",
+       "metavar": null,
+       "nargs": null,
+       "option_strings": [
+        "--prefix-cache-disk-gb"
+       ],
+       "required": false,
+       "type": "builtins.float"
       },
       {
        "class": "argparse._StoreAction",
@@ -6933,6 +7246,21 @@
        "completer": null,
        "const": true,
        "default": false,
+       "dest": "ssd_offload",
+       "help": "SSD mode: keep large embedding tables on SSD and read only the rows each token needs. Cuts memory (Qwen4-35B-A3B: ~32 GB -> ~20 GB, runs on 32 GB Macs) at a small decode-speed cost",
+       "metavar": null,
+       "nargs": 0,
+       "option_strings": [
+        "--ssd-offload"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "class": "argparse._StoreTrueAction",
+       "completer": null,
+       "const": true,
+       "default": false,
        "dest": "allow_unauthenticated_public",
        "help": "Explicitly allow network serving without an API key (e.g. an authenticated proxy)",
        "metavar": null,
@@ -7121,6 +7449,7 @@
         "deepseek_r1",
         "deepseek_r1_distill",
         "deepseek_v4",
+        "deepseek_v41",
         "vibethinker",
         "glm4",
         "glm5",
@@ -7137,7 +7466,7 @@
        "const": null,
        "default": null,
        "dest": "reasoning_parser",
-       "help": "Enable reasoning content extraction with specified parser. Extracts <think>...</think> tags into reasoning_content field. Options: inkling, gemma4, raon_1, qwen3, hy_v3, hy_v4, hy3, k2_horizon, deepseek_r1, deepseek_r1_distill, deepseek_v4, vibethinker, glm4, glm5, gpt_oss, harmony, minimax, muse, ui_tars, cohere_command4, north.",
+       "help": "Enable reasoning content extraction with specified parser. Extracts <think>...</think> tags into reasoning_content field. Options: inkling, gemma4, raon_1, qwen3, hy_v3, hy_v4, hy3, k2_horizon, deepseek_r1, deepseek_r1_distill, deepseek_v4, deepseek_v41, vibethinker, glm4, glm5, gpt_oss, harmony, minimax, muse, ui_tars, cohere_command4, north.",
        "metavar": null,
        "nargs": null,
        "option_strings": [
@@ -7160,7 +7489,7 @@
        "const": null,
        "default": null,
        "dest": "default_reasoning_effort",
-       "help": "OpenAI reasoning_effort applied to requests that send no reasoning knob (reasoning_effort / reasoning_max_tokens / enable_thinking / chat_template_kwargs.reasoning_effort). Translated exactly like a client value: a template that publishes its own effort levels (GLM-5.3, Qwen3.8) gets the nearest native level in the prompt, any other template gets the matching thinking-token cap. Use it for models whose template default is the most expensive level (GLM-5.3 renders 'Reasoning Effort: Max' unless told otherwise). Options: none, minimal, low, medium, high, xhigh.",
+       "help": "OpenAI reasoning_effort applied to requests that send no reasoning knob (reasoning_effort / reasoning_max_tokens / enable_thinking / chat_template_kwargs.reasoning_effort). Translated exactly like a client value: a template that publishes its own effort levels (GLM-5.3, Qwen3.8) gets the nearest native level in the prompt, any other template gets the matching thinking-token cap. Use it for models whose template default is the most expensive level (GLM-5.3 renders 'Reasoning Effort: Max' unless told otherwise). Some catalog aliases set their own default. Options: none, minimal, low, medium, high, xhigh.",
        "metavar": "EFFORT",
        "nargs": null,
        "option_strings": [
@@ -7933,6 +8262,9 @@
        "description": null,
        "dests": [
         "help",
+        "loop",
+        "loop_adapter",
+        "loop_adaptive",
         "cua_only",
         "yes",
         "served_model_name",
@@ -7965,6 +8297,7 @@
         "disable_disk_caches",
         "disable_model_downloads",
         "prefix_cache_size",
+        "prefix_cache_disk_gb",
         "cache_memory_mb",
         "cache_memory_percent",
         "idle_cache_clear_seconds",
@@ -8029,6 +8362,7 @@
         "vision_min_pixels",
         "vision_max_pixels",
         "mcp_config",
+        "ssd_offload",
         "allow_unauthenticated_public",
         "api_key",
         "cors_origins",
@@ -9717,7 +10051,7 @@
        "const": true,
        "default": false,
        "dest": "disable_disk_caches",
-       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
+       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no text or vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
        "metavar": null,
        "nargs": 0,
        "option_strings": [
@@ -10091,7 +10425,7 @@
        "const": true,
        "default": false,
        "dest": "disable_disk_caches",
-       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
+       "help": "Write no optional caches to disk: no prefix-cache snapshot at shutdown or idle unload (and none loaded at startup), no KV checkpoints, no text or vision prefix-cache disk tier. Takes precedence over periodic KV checkpoints and APC_DISK_ENABLED. Also set by RAPID_MLX_DISABLE_DISK_CACHES=1.",
        "metavar": null,
        "nargs": 0,
        "option_strings": [
@@ -11285,7 +11619,7 @@
  "allow_abbrev": true,
  "class": "rapid_mlx.cli_parser._PortContextArgumentParser",
  "defaults": {},
- "description": "Rapid-MLX — OpenAI- and Anthropic-compatible LLM server and Mac app for Apple\nSilicon, built on MLX, focused on reliable tool calling for coding agents.\n\nGET STARTED\n  chat (run)        Interactive chat REPL with a model\n  serve             Start OpenAI-compatible server\n  pull              Download a model to the HuggingFace cache (no server)\n  models            List available model aliases\n  recipe            Recommend the smart and fast models for this Mac\n  import            Convert a bf16/fp16 safetensors model to quantized MLX (explicit, cancel-safe)\n\nCODING AGENTS\n  agents            List, configure, and test agent integrations\n  launch            Launch coding agents with private local profiles or configure editors\n  start             Start an AI agent with a local model in one command\n  connect           Show the server's connection info and wire up a tool\n  share             Expose a local model behind a public URL via rapidmlx.com\n\nMANAGE\n  ls                List models in the local HuggingFace cache (alias for `models --cached`)\n  rm                Remove a cached model from the HuggingFace cache\n  alias             Manage user-owned model aliases\n  ps                List running rapid-mlx servers\n  status            Show local serve control status\n  log               Show recent serve API calls\n  jobs              Show serve jobs\n  top               Watch a local server (read-only)\n  info              Show the per-model profile for a model name or alias\n  upgrade (update)  Upgrade rapid-mlx to the latest version (brew / pip / install.sh)\n  doctor            Check environment health (Python, packages, HF cache, network, ...)\n  telemetry         Manage anonymous usage telemetry\n  feedback          Tell us what you want from Rapid-MLX (opens the community Discord)\n  version           Show version number\n  help              Show help for a subcommand\n\nADVANCED / EXPERIMENTAL\n  bench             Run benchmark\n  benchmark         Run or inspect reproducible local benchmarks\n  finetune (lora)   LoRA fine-tuning for local text models\n  service           Headless macOS service lifecycle (system LaunchDaemon)\n  system-one        Serve a typed decision model\n  cua               Native-accessibility computer-use agent with configurable planner",
+ "description": "Rapid-MLX — OpenAI- and Anthropic-compatible LLM server and Mac app for Apple\nSilicon, built on MLX, focused on reliable tool calling for coding agents.\n\nGET STARTED\n  chat (run)        Interactive chat REPL with a model\n  serve             Start OpenAI-compatible server\n  pull              Download a model to the HuggingFace cache (no server)\n  models            List available model aliases\n  recipe            Recommend the smart and fast models for this Mac\n  import            Convert a bf16/fp16 safetensors model to quantized MLX (explicit, cancel-safe)\n\nCODING AGENTS\n  agents            List, configure, and test agent integrations\n  launch            Launch coding agents with private local profiles or configure editors\n  start             Start an AI agent with a local model in one command\n  connect           Show the server's connection info and wire up a tool\n  share             Expose a local model behind a public URL via rapidmlx.com\n\nMANAGE\n  ls                List models in the local HuggingFace cache (alias for `models --cached`)\n  rm                Remove a cached model from the HuggingFace cache\n  alias             Manage user-owned model aliases\n  ps                List running rapid-mlx servers\n  status            Show local serve control status\n  log               Show recent serve API calls\n  jobs              Show serve jobs\n  top               Watch a local server (read-only)\n  info              Show the per-model profile for a model name or alias\n  upgrade (update)  Upgrade rapid-mlx to the latest version (brew / pip / install.sh)\n  doctor            Check environment health (Python, packages, HF cache, network, ...)\n  background        Manage the background API service\n  telemetry         Manage anonymous usage telemetry\n  feedback          Tell us what you want from Rapid-MLX (opens the community Discord)\n  version           Show version number\n  help              Show help for a subcommand\n\nADVANCED / EXPERIMENTAL\n  bench             Run benchmark\n  benchmark         Run or inspect reproducible local benchmarks\n  finetune (lora)   LoRA fine-tuning for local text models\n  service           Headless macOS service lifecycle (system LaunchDaemon)\n  system-one        Serve a typed decision model\n  cua               Native-accessibility computer-use agent with configurable planner",
  "epilog": "Examples:\n  rapid-mlx                                   # guided start for this Mac\n  rapid-mlx chat qwen3.5-4b-4bit              # chat in the terminal\n  rapid-mlx serve qwen3.5-9b-4bit --port 8000 # OpenAI/Anthropic-compatible server\n  rapid-mlx launch claude-code --model qwen3.5-9b-4bit\n  rapid-mlx recipe                            # best smart + fast models for this Mac\n\nRun `rapid-mlx <command> --help` for a command's options.\nDocs: https://rapidmlx.com/docs/\nCommunity: https://discord.gg/nZcXkUjY5R\n",
  "formatter_class": "argparse.RawDescriptionHelpFormatter",
  "groups": [

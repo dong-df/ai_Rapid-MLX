@@ -121,6 +121,7 @@ def prefill_scheduler(monkeypatch):
     import ast
     import logging
     import time
+    from collections.abc import Iterable
     from pathlib import Path
 
     from rapid_mlx import (
@@ -144,6 +145,7 @@ def prefill_scheduler(monkeypatch):
         "projected_memory_max_context",
         "memory_context_ceiling",
         "_prefill_workspace_units",
+        "_measured_solo_workspace",
         "_prefill_workspace_bytes",
         "_prefill_workspace_at",
         "_prefill_workspace_prior",
@@ -157,6 +159,7 @@ def prefill_scheduler(monkeypatch):
         "_select_adaptive_prefill_size",
         "_apply_adaptive_prefill_size",
         "_prefill_cohort_fits",
+        "_prefill_cohort_memory_fits",
         "_mllm_prefill_chunk",
         "_enforce_metal_cap_at_admission",
         "fail_step",
@@ -177,6 +180,8 @@ def prefill_scheduler(monkeypatch):
         _COLD_PREFILL_TRANSIENT_KV_MULTIPLE=3.5,
         _PREFILL_ATTENTION_SCORE_COPIES=8,
         _PREFILL_WORKSPACE_MEASURED_HEADROOM=1.25,
+        can_park_prefills=lambda bg: False,
+        Iterable=Iterable,
         mx=SimpleNamespace(
             metal=SimpleNamespace(is_available=lambda: True),
             device_info=lambda: {"max_recommended_working_set_size": 27 * 1024**3},

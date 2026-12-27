@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -79,8 +80,12 @@ AUDIO_ALIASES_PATH = ROOT / "rapid_mlx" / "audio" / "aliases.json"
 UNMIRRORED_PATH = ROOT / "scripts" / "mirror_unmirrored.json"
 MAX_WORKERS = 32
 HF_MAX_WORKERS = 8
-DEFAULT_DEADLINE_SECONDS = 1500.0
+# A clean nightly run takes about 1080 s. On a night when the mirror answers
+# 429 with long Retry-After values the audit was on course for about 2300 s
+# when the old 1500 s deadline stopped it (#6201).
+DEFAULT_DEADLINE_SECONDS = 3300.0
 MAX_RETRY_AFTER_SECONDS = 300.0
+BODY_READ_ATTEMPTS = 3
 PROGRESS_INTERVAL_SECONDS = 30.0
 PROGRESS_REPO_INTERVAL = 10
 PROGRESS_PROBE_INTERVAL = 100
@@ -307,7 +312,7 @@ _OPENER = urllib.request.build_opener(_FinalUrlRedirectHandler())
 
 
 class _AuditAbortError(RuntimeError):
-    """Stop work that was already admitted when another probe exhausted."""
+    """Stop work that was already admitted once the audit cannot finish."""
 
 
 class _MirrorAdmission:
@@ -326,10 +331,12 @@ class _MirrorAdmission:
         self.last_halved_epoch: int | None = None
         self.successes = 0
         self.deadline: float | None = None
+        self.abort_reason = "an exhausted probe"
 
     def reset(self, workers: int, deadline: float | None) -> None:
         with self._condition:
             self.abort_event.clear()
+            self.abort_reason = "an exhausted probe"
             self.ceiling = max(1, min(workers, MAX_WORKERS))
             self.limit = self.ceiling
             self.active = 0
@@ -342,18 +349,21 @@ class _MirrorAdmission:
             self.deadline = deadline
             self._condition.notify_all()
 
-    def abort(self) -> None:
-        self.abort_event.set()
+    def abort(self, reason: str | None = None) -> None:
+        # The first cause wins: every later probe only observes the abort.
         with self._condition:
+            if reason is not None and not self.abort_event.is_set():
+                self.abort_reason = reason
+            self.abort_event.set()
             self._condition.notify_all()
 
     def _check_abort(self) -> None:
         if self.abort_event.is_set():
-            raise _AuditAbortError("mirror audit aborted after an exhausted probe")
+            raise _AuditAbortError(f"mirror audit aborted after {self.abort_reason}")
 
     def _check_deadline(self, end: float) -> None:
         if self.deadline is not None and end > self.deadline:
-            self.abort()
+            self.abort("a required mirror wait exceeded the audit deadline")
             raise RuntimeError("required mirror wait exceeds audit deadline")
 
     def wait_delay(
@@ -384,7 +394,7 @@ class _MirrorAdmission:
                 self._check_abort()
                 now = clock()
                 if self.deadline is not None and now >= self.deadline:
-                    self.abort()
+                    self.abort("the audit deadline was reached")
                     raise RuntimeError("mirror audit deadline reached")
                 delay = max(0.0, self.cooldown_until - now)
                 if not delay:
@@ -753,24 +763,35 @@ def _public_probe(repo_id: str, item: HfFile) -> MirrorProbe:
         _profile_counts[f"mirror_{method}_calls"] += 1
     _REQUEST_CONTEXT.kind = "mirror"
     try:
-        response = _request(_mirror_url(repo_id, item.path), method=method.upper())
-        with response:
-            status = int(getattr(response, "status", response.getcode()))
-            raw_size = response.headers.get("Content-Length")
-            size = int(raw_size) if raw_size and raw_size.isdigit() else None
-            body = (
-                response.read(SMALL_NON_LFS_MAX_BYTES + 1)
-                if fetch_body and 200 <= status < 300
-                else None
-            )
-            if body is not None and size is None:
-                size = len(body)
-            return MirrorProbe(
-                status=status,
-                size=size,
-                etag=response.headers.get("ETag"),
-                blob_oid=_git_blob_oid(body) if body is not None else None,
-            )
+        for attempt in range(BODY_READ_ATTEMPTS):
+            response = _request(_mirror_url(repo_id, item.path), method=method.upper())
+            try:
+                with response:
+                    status = int(getattr(response, "status", response.getcode()))
+                    raw_size = response.headers.get("Content-Length")
+                    body = (
+                        response.read(SMALL_NON_LFS_MAX_BYTES + 1)
+                        if fetch_body and 200 <= status < 300
+                        else None
+                    )
+                    headers = response.headers
+            except (OSError, http.client.HTTPException):
+                # The request retries cover connecting and headers only; a body
+                # that stalls mid-read is just as transient, so ask again.
+                if attempt == BODY_READ_ATTEMPTS - 1:
+                    raise
+                _record_mirror_retry("body_read", 0.0, None)
+                continue
+            break
+        size = int(raw_size) if raw_size and raw_size.isdigit() else None
+        if body is not None and size is None:
+            size = len(body)
+        return MirrorProbe(
+            status=status,
+            size=size,
+            etag=headers.get("ETag"),
+            blob_oid=_git_blob_oid(body) if body is not None else None,
+        )
     finally:
         _REQUEST_CONTEXT.kind = None
         with _COUNT_LOCK:
@@ -1435,7 +1456,7 @@ def _parser() -> argparse.ArgumentParser:
         "--deadline-seconds",
         type=float,
         default=DEFAULT_DEADLINE_SECONDS,
-        help="fail before a required wait exceeds this job budget (default: 1500)",
+        help="fail before a required wait exceeds this job budget (default: 3300)",
     )
     parser.add_argument(
         "--aliases-path", type=Path, default=ALIASES_PATH, help=argparse.SUPPRESS

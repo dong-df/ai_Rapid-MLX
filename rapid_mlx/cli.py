@@ -76,6 +76,8 @@ _MODEL_CONSENT_REQUIRED_MESSAGE = (
 DEFAULT_SERVE_PORT = 8000
 DEFAULT_SERVE_PORT_CANDIDATES = 10
 DEFAULT_SYSTEM_ONE_PORT = 8700
+# Pass counts with a published default loop adapter (mlx/default_t{N}).
+_DEFAULT_LOOP_ADAPTER_PASSES = (2, 3)
 # Darwin's TCP_CONNECTION_INFO returns ``struct tcp_connection_info``.
 # Request a full, future-tolerant buffer instead of the one byte that happens
 # to contain ``tcpi_state``; kernels may reject undersized option buffers.
@@ -229,11 +231,13 @@ def _log_disk_cache_policy(args, logger) -> None:
         return
     logger.info(
         "Disk caches disabled by %s: no prefix-cache snapshot, KV checkpoints "
-        "or vision prefix-cache disk tier is written",
+        "or text or vision prefix-cache disk tier is written",
         source,
     )
     for setting in disk_caches.overruled_settings(
-        kv_disk_checkpoint_interval=getattr(args, "kv_disk_checkpoint_interval", 0) or 0
+        kv_disk_checkpoint_interval=getattr(args, "kv_disk_checkpoint_interval", 0)
+        or 0,
+        prefix_cache_disk_gb=getattr(args, "prefix_cache_disk_gb", 0),
     ):
         logger.warning("%s ignored: disk caches disabled by %s", setting, source)
 
@@ -352,20 +356,37 @@ def _is_ipv6_host(host: str) -> bool:
 def _port_collision_host(host: str, port: int) -> str | None:
     """Return the first bind address that collides, or ``None`` if free.
 
-    Wildcard hosts use the same loopback-shadow check as the serve preflight.
+    Wildcard IPv4 binds also check loopback. Specific IPv4 binds check for
+    wildcard listeners when an exclusive bind fails with EADDRINUSE.
     The sockets are probes only: each is closed before this function returns.
     """
     import errno
     import socket
 
-    if host in _wildcard_host_aliases():
+    wildcard = host in _wildcard_host_aliases()
+    if wildcard:
         hosts_to_probe: tuple[str, ...] = (host, "127.0.0.1")
+    elif sys.platform == "darwin" and not _is_ipv6_host(host):
+        # Only Darwin lets a reused specific-address bind succeed under a
+        # live wildcard listener. Elsewhere the wildcard probe would collide
+        # with unrelated listeners on other addresses.
+        hosts_to_probe = (host, "0.0.0.0")
     else:
         hosts_to_probe = (host,)
 
     for probe_host in hosts_to_probe:
         family = socket.AF_INET6 if _is_ipv6_host(probe_host) else socket.AF_INET
         with socket.socket(family, socket.SOCK_STREAM) as probe:
+            if not wildcard and family == socket.AF_INET and probe_host == host:
+                try:
+                    probe.bind((probe_host, port))
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+                else:
+                    return None
+                # Allow TIME_WAIT, but check both addresses because reused
+                # specific binds can succeed under a live wildcard listener.
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((probe_host, port))
@@ -393,6 +414,11 @@ def _exit_for_port_collision(
 ) -> NoReturn:
     """Emit the established preflight failure and terminate with rc 1."""
 
+    if os.environ.get("RAPID_MLX_BACKGROUND") == "1":
+        # LaunchAgent respawn: another server owns the port; exit 0 so
+        # launchd (KeepAlive SuccessfulExit=false) does not restart us.
+        print(f"  Port {port} already serving; background service not needed.")
+        sys.exit(0)
     from rapid_mlx.control.protocol import report
     from rapid_mlx.telemetry.server_start import failed
 
@@ -455,8 +481,7 @@ def _port_preflight_or_die(
     entrypoints to actually close the bypass).
 
     ``::1`` is intentionally NOT probed when the user binds an IPv4
-    wildcard: macOS treats v4 and v6 loopback as distinct stacks, and
-    uvicorn's IPv4 bind never collides with an IPv6 listener. When the
+    wildcard because an IPv6-only listener does not overlap IPv4. When the
     user EXPLICITLY binds an IPv6 host, we switch the probe family to
     ``AF_INET6`` so the bind doesn't spuriously fail (codex round-1
     MED #6 on PR #855 — pre-fix ``--host ::1`` raised ``OSError`` from
@@ -1030,8 +1055,53 @@ def _print_unknown_model_help(name: str, *, full_path_example: str) -> None:
     # only contradict the first header a user lands on (dogfood #2126:
     # this line said "182 aliases" while ``models`` opened with "172").
     # Let ``models`` be the single source of truth for the counts.
-    print("  Run `rapid-mlx models` to see all available aliases,")
+    print("  Run `rapid-mlx models --all` to see all available aliases,")
     print(f"  or pass a full path like: {full_path_example}")
+
+
+def _alias_in_canonical_case(model: str) -> str:
+    """Map ``Qwen4-35B`` to the alias ``qwen4-35b``; return anything else as is."""
+    if os.path.exists(model):
+        return model
+    from rapid_mlx.model_aliases import alias_ignoring_case
+    from rapid_mlx.user_aliases import UserAliasError
+
+    try:
+        canonical = alias_ignoring_case(model)
+    except UserAliasError:
+        return model  # the resolver reports a broken user alias file
+    if canonical is None:
+        return model
+    print(f"  Note: model aliases are lowercase; using {canonical}.")
+    return canonical
+
+
+def _print_tag_suffix_help(name: str, *, file=None) -> bool:
+    """Explain a ``name:tag`` reference; return False when ``name`` has no tag."""
+    from rapid_mlx.model_aliases import list_aliases, suggest_similar
+    from rapid_mlx.model_reference import tag_suffix_candidate
+
+    candidate = tag_suffix_candidate(name)
+    if candidate is None:
+        return False
+    print(
+        f"\n  Error: '{name}' has a ':tag' suffix. "
+        "Rapid-MLX model names do not use one.",
+        file=file,
+    )
+    if "/" in candidate:
+        print(f"  Use: {candidate}", file=file)
+        return True
+    known = list_aliases()
+    exact = [a for a in (candidate, f"{candidate}-4bit") if a in known]
+    similar = suggest_similar(candidate)
+    if not exact:
+        # No alias for that size: also offer what the typed name is closest to.
+        similar += suggest_similar(name)
+    suggestions = list(dict.fromkeys(exact + similar))[:4]
+    if suggestions:
+        print(f"  Did you mean: {', '.join(suggestions)}?", file=file)
+    return True
 
 
 def _print_model_load_error(args: argparse.Namespace, exc: BaseException) -> None:
@@ -1044,6 +1114,8 @@ def _print_model_load_error(args: argparse.Namespace, exc: BaseException) -> Non
     )
 
     model_ref = getattr(args, "_original_alias", None) or args.model
+    if _print_tag_suffix_help(model_ref, file=sys.stderr):
+        return
     local_message = local_model_failure_message(
         model_ref, exc, include_supplied_path=True
     )
@@ -1062,6 +1134,7 @@ def _print_model_load_error(args: argparse.Namespace, exc: BaseException) -> Non
         "other",
         "corrupt_weights",
         "incompatible_weights",
+        "quantization_mismatch",
         "invalid_config",
         "backend_load_failed",
         "insufficient_memory",
@@ -1712,9 +1785,14 @@ def _missing_download_bytes(
     revision_override: str | None = None,
     allow_patterns: list[str] | None = None,
 ) -> int:
-    """Estimate uncached selected bytes; return zero when size is unavailable."""
+    """Estimate uncached selected bytes; return zero when no download is needed."""
     # Skip if model is a local path that already exists.
     if os.path.exists(model_name):
+        return 0
+
+    from rapid_mlx import model_downloads
+
+    if model_downloads.disabled() or _cache_runnability(model_name) is True:
         return 0
 
     from rapid_mlx.model_aliases import resolve_hub_model, resolve_revision
@@ -1772,6 +1850,10 @@ def _missing_download_bytes(
     try:
         from huggingface_hub import model_info, try_to_load_from_cache
 
+        from rapid_mlx._download_gate import (
+            _HF_API_TIMEOUT_SECONDS,
+            call_with_deadline,
+        )
         from rapid_mlx._mirror import _packaged_digest_info
         from rapid_mlx.model_aliases import subfolder_allow_patterns
 
@@ -1786,10 +1868,14 @@ def _missing_download_bytes(
             else None
         )
         if info is None:
-            info = (
-                model_info(model_name, revision=revision_override, files_metadata=True)
-                if revision_override is not None
-                else model_info(model_name, files_metadata=True)
+            metadata_kwargs: dict[str, object] = {"files_metadata": True}
+            if revision_override is not None:
+                metadata_kwargs["revision"] = revision_override
+            info = call_with_deadline(
+                model_info,
+                _HF_API_TIMEOUT_SECONDS,
+                model_name,
+                **metadata_kwargs,
             )
         revision = getattr(info, "sha", None)
         if selection is not None:
@@ -2141,7 +2227,7 @@ def _apply_mtp_cli_model_type_reconciliation(
         print(f"error: {exc}", file=sys.stderr)
         _serve_usage_exit()
     if (
-        _eligibility_model_type == "qwen4_exp"
+        _eligibility_model_type in {"qwen4_exp", "qwen4_moe"}
         and explicit_depth
         and scheduler_config.mtp_max_k == 2
     ):
@@ -2159,19 +2245,37 @@ def _resolve_mtp_depth_for_model(
 ) -> int:
     """Return the validated native-MTP depth for a checkpoint family."""
 
-    if model_type != "qwen4_exp":
+    if model_type not in {"qwen4_exp", "qwen4_moe"}:
         return requested
     if not explicit:
         # Keep the production default at the previously qualified K=1.
         # K=2 is an explicit-only capability because its indexed-QSA speedup
         # is qualified at ultra-long context, not across shorter prompts.
         return 1
+    if model_type == "qwen4_moe":
+        # Only K=1 is qualified for Qwen4 MoE; the chained K=2 path was
+        # qualified on Flash-Next's long-context indexed-QSA workload only.
+        if requested != 1:
+            raise ValueError(
+                "Qwen4 native MTP currently supports num_speculative_tokens=1"
+            )
+        return requested
     if requested not in {1, 2}:
         raise ValueError(
             "Qwen3.8 Flash-Next native MTP currently supports "
             "num_speculative_tokens in [1, 2]"
         )
     return requested
+
+
+def _smaller_alias_for_this_mac(user_typed: str, total_ram_gb: float) -> str | None:
+    """Name a curated alias that fits this Mac, for a memory-floor refusal."""
+    try:
+        from .recommendations import memory_tier_recommendation
+
+        return memory_tier_recommendation(total_ram_gb, exclude=user_typed)
+    except Exception:
+        return None
 
 
 def _check_alias_min_memory(user_typed: str, *, stream=None) -> None:
@@ -2203,6 +2307,9 @@ def _check_alias_min_memory(user_typed: str, *, stream=None) -> None:
         return
     if profile is None:
         return
+    from .byom.preflight import effective_memory_profile, ssd_offload_hint
+
+    raw_profile, profile = profile, effective_memory_profile(profile)
     floor_gb = getattr(profile, "min_memory_gb", None)
     if floor_gb is None or floor_gb <= 0:
         return
@@ -2233,6 +2340,13 @@ def _check_alias_min_memory(user_typed: str, *, stream=None) -> None:
             "become unresponsive.\n",
             file=sys.stderr,
         )
+        if hint := ssd_offload_hint(raw_profile, user_typed, total_ram_bytes):
+            print(hint, file=sys.stderr)
+        # The curated picks are text models, so only offer one for a text alias.
+        is_text = getattr(raw_profile, "modality", "text") == "text"
+        fitting = _smaller_alias_for_this_mac(user_typed, total_ram_gb)
+        if is_text and fitting:
+            print(f"  A smaller model that fits this Mac: {fitting}", file=sys.stderr)
         print("  Pick a smaller model: rapid-mlx models", file=sys.stderr)
         from .memory_budget import MetalPreflightError
         from .telemetry.server_start import set_exit_reason
@@ -2320,6 +2434,15 @@ def _check_memory_capacity(model_name: str, *, alias: str | None = None) -> None
         # The preflight is best-effort. Unknown aliases retain the conservative
         # disk-derived fallback below.
         catalog_profile = None
+    if catalog_profile is not None:
+        from rapid_mlx.byom.preflight import effective_memory_profile
+
+        ssd_profile = effective_memory_profile(catalog_profile)
+        if ssd_profile is not catalog_profile:
+            # ``serve --ssd-offload``: embedding tables stay on SSD, so the
+            # working set is the measured SSD-mode resident footprint.
+            catalog_profile = ssd_profile
+            catalog_working_gb = ssd_profile.resident_memory_gb
 
     # Resolve model size in bytes — local path, then HF cache, then HF API.
     model_size_bytes = 0
@@ -2759,6 +2882,88 @@ def _refuse_model_download(model_name: str) -> None:
     raise exc
 
 
+def _flash_1214_missing_bytes() -> int:
+    from . import model_downloads
+    from .models.deepseek_v41_native.artifacts_1214 import (
+        FLASH_1214_ALIAS,
+        flash_1214_cache_status,
+    )
+
+    missing = flash_1214_cache_status().missing_bytes
+    if missing and _offline_hub_mode_active():
+        _refuse_offline_uncached(FLASH_1214_ALIAS)
+    if missing and model_downloads.disabled():
+        _refuse_model_download(FLASH_1214_ALIAS)
+    return missing
+
+
+# The Flash 1214 download this process may make without asking again: the
+# amount shown at the most recent download gate, then zero once the files are
+# in place. None means nothing was admitted here (an internal start that never
+# went through a gate).
+_flash_1214_admitted_bytes: int | None = None
+_FLASH_1214_ADMITTED_ENV = "RAPID_MLX_FLASH_1214_ADMITTED_BYTES"
+
+
+def _admit_flash_1214_download(missing: int) -> None:
+    global _flash_1214_admitted_bytes
+    _flash_1214_admitted_bytes = missing
+    # Every server this process starts (chat, run, bench) inherits the
+    # environment and reads the amount back in main(), so none of them can
+    # download more than was shown here.
+    os.environ[_FLASH_1214_ADMITTED_ENV] = str(missing)
+
+
+def _admit_flash_1214_switch() -> bool:
+    """Download gate for an in-chat switch to Flash 1214.
+
+    The repository gate never sees this alias, so show what is missing and
+    ask, like the command-line gate, and admit that amount for the download
+    that follows. False means the user declined or the download is refused.
+    """
+    from ._download_gate import confirm_or_abort
+    from .models.deepseek_v41_native.artifacts_1214 import FLASH_1214_ALIAS
+
+    try:
+        missing = _flash_1214_missing_bytes()
+        if missing:
+            confirm_or_abort(FLASH_1214_ALIAS, missing, threshold_bytes=1)
+    except SystemExit:
+        return False
+    _admit_flash_1214_download(missing)
+    return True
+
+
+def _prefetch_flash_1214(*, force_disk_check: bool, report_cached: bool = False):
+    from .models.deepseek_v41_native.artifacts_1214 import (
+        FLASH_1214_ALIAS,
+        resolve_flash_1214_paths,
+    )
+    from .telemetry.server_start import failure_stage
+
+    with failure_stage("download"):
+        missing = _flash_1214_missing_bytes()
+        admitted = _flash_1214_admitted_bytes
+        if admitted is not None and missing > admitted:
+            # Files that were present when the download was shown (or already
+            # fetched) are gone, for example an external model folder that was
+            # disconnected. Never fetch the difference without asking.
+            print(
+                f"Error: {FLASH_1214_ALIAS} now needs a "
+                f"{_format_bytes(missing)} download, more than the "
+                f"{_format_bytes(admitted)} shown before. Check that "
+                "your model folder is still connected, then run the command again.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        _check_download_disk_space(missing, force=force_disk_check)
+        paths = resolve_flash_1214_paths(max_download_bytes=missing)
+    _admit_flash_1214_download(0)
+    if report_cached and not missing:
+        print("  Flash 1214 is already available. Nothing to download.")
+    return paths
+
+
 def _claim_hub_guidance_render() -> bool:
     """Claim the process-wide right to print Hub network guidance."""
     global _hub_guidance_rendered
@@ -3094,6 +3299,11 @@ def _ensure_target_model_downloaded(
         profile = None
     if profile is not None and getattr(profile, "enforce_min_memory", False):
         _check_alias_min_memory(model_name)
+    from .models.deepseek_v41_native.artifacts_1214 import is_flash_1214
+
+    if is_flash_1214(model_name):
+        _prefetch_flash_1214(force_disk_check=force_disk_check)
+        return
     # Registered image checkpoints are immutable execution contracts. Resolve
     # the contract before probing cachedness: ``_cache_runnability`` treats a
     # pinned image repo specially and must not let a complete moving ``main``
@@ -5465,6 +5675,30 @@ def _legacy_prefix_cache_dropped_flags(args, argv: list[str]) -> list[str]:
     return dropped
 
 
+def _config_declares_recurrent_state(config: dict | None) -> bool:
+    """True if the checkpoint config lists convolution or recurrent layers.
+
+    Their state cannot be rewound, so a conversation is only kept through the
+    bounded trim-free path, like the sliding-window families below. Read from
+    ``layer_types`` so that a checkpoint without an ``is_hybrid`` alias entry,
+    or a bare local path, does not read the whole conversation every turn. The
+    language config of a VLM is judged first and alone when it lists layers.
+    """
+    if not isinstance(config, dict):
+        return False
+    for level in (config.get("text_config"), config):
+        listed = level.get("layer_types") if isinstance(level, dict) else None
+        if listed:
+            kinds = ("conv", "linear_attention", "mamba", "recurrent")
+            return any(
+                kind in layer
+                for layer in listed
+                if isinstance(layer, str)
+                for kind in kinds
+            )
+    return False
+
+
 def _config_declares_sliding_window(config: dict | None) -> bool:
     """True if the checkpoint config declares sliding-window (local) attention.
 
@@ -5804,7 +6038,10 @@ def _needs_bounded_trim_free_reuse(
     # so it also covers a bare local path that resolves to no alias, which is
     # exactly how #2061 was served). This does NOT touch routing — is_hybrid is
     # untouched, so no throttle and no hybrid allocation path / wedge.
-    if _config_declares_sliding_window(_resolve_checkpoint_config(model_name, profile)):
+    config = _resolve_checkpoint_config(model_name, profile)
+    if _config_declares_sliding_window(config) or _config_declares_recurrent_state(
+        config
+    ):
         return True
 
     return is_deepseek_v4_0731(model_name)
@@ -7330,6 +7567,69 @@ def serve_command(args):
 
     from .models.deepseek_v41_native.lanes import serve_lanes
 
+    raw_loop = getattr(args, "loop", None)
+    allow_bundled_loop = raw_loop is None
+    loop_passes = 1 if raw_loop is None else raw_loop
+    loop_adapter = getattr(args, "loop_adapter", None)
+    loop_adaptive = getattr(args, "loop_adaptive", None)
+    if (
+        loop_passes < 1
+        or (loop_passes == 1 and loop_adapter is not None)
+        or (raw_loop == 1 and loop_adaptive is not None)
+    ):
+        print(
+            "error: --loop requires N >= 1 and --loop-adapter/--loop-adaptive require N > 1",
+            file=sys.stderr,
+        )
+        _serve_usage_exit()
+    if (
+        loop_passes > 1
+        and loop_adapter is None
+        and loop_passes not in _DEFAULT_LOOP_ADAPTER_PASSES
+    ):
+        supported = ", ".join(f"--loop {n}" for n in _DEFAULT_LOOP_ADAPTER_PASSES)
+        print(
+            f"error: --loop {loop_passes} has no published loop adapter; "
+            f"use {supported}, or pass your own with --loop-adapter",
+            file=sys.stderr,
+        )
+        _serve_usage_exit()
+    if loop_passes > 1:
+        from .api.utils import _prefetch_config_for_degrade_probe
+        from .model_aliases import resolve_model, resolve_revision
+        from .model_metadata import read_model_metadata
+
+        model_ref = args.model
+        alias = getattr(args, "_original_alias", None)
+        if model_ref:
+            model_ref = (
+                alias
+                if alias and not os.path.isdir(model_ref) and resolve_revision(alias)
+                else resolve_model(model_ref)
+            )
+            _prefetch_config_for_degrade_probe(model_ref)
+        metadata = read_model_metadata(model_ref) if model_ref else None
+        from .models.qwen4_loop import LOOP_MODEL_TYPES
+
+        if (
+            metadata is None
+            or (metadata.config or {}).get("model_type") not in LOOP_MODEL_TYPES
+        ):
+            print(
+                "error: --loop requires a model with model_type qwen4_exp",
+                file=sys.stderr,
+            )
+            _serve_usage_exit()
+        if getattr(args, "mllm", False) or getattr(args, "force_spec_decode", False):
+            print(
+                "error: --loop requires text-only serving without speculative decoding",
+                file=sys.stderr,
+            )
+            _serve_usage_exit()
+        args.no_mllm = args.no_spec_decode = args.disable_prefix_cache = True
+        args.use_paged_cache = False
+        args.pflash = "off"
+
     try:
         args.dsv41_lanes = serve_lanes(
             getattr(args, "dsv41_lanes", 1), getattr(args, "model", None)
@@ -7359,7 +7659,9 @@ def serve_command(args):
     from rapid_mlx.local_models import flush_serve_startup_notes
 
     flush_serve_startup_notes(args)
-    disk_caches.configure(getattr(args, "disable_disk_caches", False))
+    disk_caches.configure(
+        getattr(args, "disable_disk_caches", False) or loop_passes > 1
+    )
     from .server import _resolve_api_key
     from .server_exposure import normalize_bind_host, validate_server_exposure
 
@@ -7514,8 +7816,10 @@ def serve_command(args):
         require_pins,
         resolve_product_paths,
     )
+    from .models.deepseek_v41_native.artifacts_1214 import is_flash_1214
 
     _v41_artifact = product_artifact(args.model)
+    _v41_flash_1214 = is_flash_1214(args.model)
     # The qualification override only applies to the co-located product lane;
     # it must never affect any other model, including the original V4.1 lane.
     _v41_local = (
@@ -7523,7 +7827,7 @@ def serve_command(args):
         if _v41_artifact is not None and _v41_artifact.draft_subfolder
         else None
     )
-    _owns_v41_product_download = is_product_target(args.model)
+    _owns_v41_product_download = _v41_flash_1214 or is_product_target(args.model)
     if _v41_artifact is not None and _v41_local is None:
         require_pins(_v41_artifact)
     if _owns_v41_product_download:
@@ -7875,7 +8179,7 @@ def serve_command(args):
         # download path (``_ensure_model_downloaded`` on ``args.model``)
         # relies on.
         _probe_model = _resolve_model(args.model)
-        _stub_notice = weightless_stub_notice(_probe_model)
+        _stub_notice = None if _v41_flash_1214 else weightless_stub_notice(_probe_model)
         if _stub_notice:
             # stderr + flush: in the exact non-TTY / RAPID_MLX_AUTO_PULL=1
             # case this notice targets, block-buffered stdout may never
@@ -7912,7 +8216,13 @@ def serve_command(args):
     # ImageEngine. The
     # generic prefetch resolves repository HEAD and downloads every file,
     # including unreviewed scripts and samples, before that guarded path runs.
-    if _owns_v41_product_download and _v41_artifact != REAP:
+    _flash_1214_paths = None
+    if _v41_flash_1214:
+        _configure_bootstrap_logging(args.log_level)
+        _flash_1214_paths = _prefetch_flash_1214(
+            force_disk_check=getattr(args, "force_disk_check", False)
+        )
+    elif _owns_v41_product_download and _v41_artifact != REAP:
         from rapid_mlx.telemetry.server_start import failure_stage
 
         assert _v41_artifact is not None
@@ -8059,7 +8369,8 @@ def serve_command(args):
     # optional kernel installation at INFO. Apply the parsed level first so a
     # WARNING/ERROR serve does not leak those lines before configure_logging()
     # gets a chance to run.
-    _configure_bootstrap_logging(args.log_level)
+    if not _v41_flash_1214:
+        _configure_bootstrap_logging(args.log_level)
 
     # Import unified server
     from . import server
@@ -8069,6 +8380,21 @@ def serve_command(args):
 
     logger = logging.getLogger(__name__)
     uvicorn_log_level = server.configure_logging(args.log_level)
+    # Hub repo IDs can also set _original_alias when their spelling is normalized.
+    original_alias = getattr(args, "_original_alias", None)
+    if (
+        original_alias
+        and "/" not in original_alias
+        and getattr(args, "default_reasoning_effort", None) is None
+        and _serve_profile is not None
+        and _serve_profile.default_reasoning_effort is not None
+    ):
+        args.default_reasoning_effort = _serve_profile.default_reasoning_effort
+        logger.info(
+            "Default reasoning effort: %s (from model catalog; "
+            "override with --default-reasoning-effort)",
+            args.default_reasoning_effort,
+        )
     _log_disk_cache_policy(args, logger)
 
     # Validate tool calling arguments
@@ -8128,6 +8454,11 @@ def serve_command(args):
         _serve_usage_exit(1)
     import math
 
+    disk_gb = getattr(args, "prefix_cache_disk_gb", None)
+    if disk_gb is not None and not 0 <= disk_gb < math.inf:
+        print("Error: --prefix-cache-disk-gb must be finite and >= 0")
+        _serve_usage_exit(1)
+
     idle_cache_clear_seconds = getattr(args, "idle_cache_clear_seconds", None)
     if idle_cache_clear_seconds is not None:
         if not math.isfinite(idle_cache_clear_seconds) or idle_cache_clear_seconds < 0:
@@ -8185,7 +8516,7 @@ def serve_command(args):
     # the effective lane, NOT the raw multimodal classification: a hybrid VLM
     # that auto-downgrades to the text-only lane is PFlash-capable there,
     # exactly as an explicit ``--text-only`` run would be (#352 dogfood P1-②).
-    if serve_runtime_lane(args) in {"engine", "ddtree"}:
+    if not _v41_flash_1214 and serve_runtime_lane(args) in {"engine", "ddtree"}:
         pflash_config, _serve_is_mllm = resolve_serve_pflash_config(
             args, resolve_auto_config=resolve_auto_config
         )
@@ -8673,6 +9004,16 @@ def serve_command(args):
             max_concurrent_requests=args.max_concurrent_requests,
             cors_policy=server.get_resolved_cors_policy(),
             reasoning_parser_name=args.reasoning_parser,
+            **(
+                {
+                    "flash_1214_paths": _flash_1214_paths,
+                    "tool_call_parser": (
+                        args.tool_call_parser if args.enable_auto_tool_choice else None
+                    ),
+                }
+                if _v41_flash_1214
+                else {}
+            ),
         )
         return
 
@@ -8926,6 +9267,7 @@ def serve_command(args):
         prefix_cache_size=args.prefix_cache_size,
         # R15-P1 (task #303): radix-tree prefix-cache index.
         prefix_cache_index=getattr(args, "prefix_cache_index", "radix"),
+        prefix_cache_disk_gb=getattr(args, "prefix_cache_disk_gb", 0),
         # Memory-aware cache options
         use_memory_aware_cache=not args.no_memory_aware_cache,
         cache_memory_mb=args.cache_memory_mb,
@@ -9254,6 +9596,9 @@ def serve_command(args):
             enable_disk_stream=getattr(args, "disk_stream", False),
             disk_stream_cache_gb=getattr(args, "disk_stream_cache_gb", 1.0),
             adapter_path=getattr(args, "adapter", None),
+            loop=(loop_passes, loop_adapter) if loop_passes > 1 else None,
+            allow_bundled_loop=allow_bundled_loop,
+            loop_adaptive=loop_adaptive,
             effective_runtime_config=_effective_runtime_config,
         )
     except OptionalRuntimeMissing:
@@ -9628,7 +9973,7 @@ def _run_submit_flow(
         print(
             f"  Error: --submit requires the canonical alias key "
             f"(e.g. 'qwen3.5-9b-4bit'), not the resolved HF path "
-            f"'{user_typed}'. Run `rapid-mlx models` for the whitelist."
+            f"'{user_typed}'. Run `rapid-mlx models --all` for the whitelist."
         )
         return 2
     profile = resolve_profile(user_typed)
@@ -10013,6 +10358,17 @@ def bench_command(args):
     # required ``buckets`` field carries comparable numbers (the
     # lightweight tier-speed probe is NEVER submitted — its results
     # aren't apples-to-apples with the community DB).
+    if getattr(args, "tier", None) and not getattr(args, "base_url", None):
+        from .models.deepseek_v41_native.artifacts_1214 import is_flash_1214
+
+        if is_flash_1214(args.model):
+            # Tier runs start a server per stage and restart it after a
+            # failure. Fetch here, once, so the admitted download is spent in
+            # this process and every server it starts is admitted nothing.
+            _prefetch_flash_1214(
+                force_disk_check=getattr(args, "force_disk_check", False)
+            )
+
     if getattr(args, "tier", None) and getattr(args, "submit", False):
         sys.exit(_run_tier_submit_flow(args))
 
@@ -11220,6 +11576,12 @@ def recipe_command(args) -> None:
         else this_mac_url(round(ram_gb))
     )
     print(f"\nMeasured speeds on Macs like this one: {link}")
+    from rapid_mlx.first_run import offer_first_chat, start_here_hint
+
+    if hint := start_here_hint():
+        print()
+        print(hint)
+        offer_first_chat()
 
 
 def _recipe_free_disk_gb() -> float | None:
@@ -11531,6 +11893,18 @@ def _available_models_json_payload() -> dict:
                 p, "mtp_continuous_batching_tier", "unknown"
             ),
             "mtp_default_enabled": bool(getattr(p, "mtp_default_enabled", True)),
+            # Advertise the standard DFlash2 preset to Desktop.
+            **(
+                {
+                    "supports_dflash": True,
+                    "dflash_draft_model": p.dflash_draft_model,
+                    "dflash_algorithm": p.dflash_algorithm,
+                }
+                if p.supports_dflash
+                and p.dflash_algorithm == "dflash2"
+                and p.dflash_backend is None
+                else {}
+            ),
             "tensorfold_mtp": bool(getattr(p, "tensorfold_mtp", False)),
             "tensorfold_kernel": bool(getattr(p, "tensorfold_kernel", False)),
             "tensorfold_target_revision": getattr(
@@ -11675,6 +12049,13 @@ def models_command(args):
 
     # JSON mode emits ONLY the payload on stdout — no staleness banner, no
     # table — so a caller can pipe it straight into a parser.
+    if getattr(args, "all", False) and getattr(args, "cached", False):
+        print(
+            "rapid-mlx models: --all lists the catalog and cannot be combined "
+            "with --cached",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     if getattr(args, "json", False):
         import json as _json
 
@@ -11685,6 +12066,27 @@ def models_command(args):
         return
 
     print_staleness_warning_if_any()
+
+    from rapid_mlx.models_view import short_view_lines, wants_short_view
+
+    if wants_short_view(args):
+        from rapid_mlx.decode_expectations import detected_chip
+        from rapid_mlx.recommendations import physical_ram_gb
+
+        try:
+            from rapid_mlx.first_run import start_here_hint
+
+            short = short_view_lines(
+                physical_ram_gb(), chip=detected_chip(), start_hint=start_here_hint()
+            )
+        except Exception:
+            short = None  # any policy problem falls back to the full table
+        if short is not None:
+            print("\n".join(short))
+            from rapid_mlx.first_run import offer_first_chat
+
+            offer_first_chat()
+            return
 
     if getattr(args, "cached", False):
         _print_cached_models()
@@ -11809,6 +12211,13 @@ def models_command(args):
         audio_entries = [e for e in _all_audio if search_term in e.alias.casefold()]
     else:
         audio_entries = _all_audio
+
+    from rapid_mlx.first_run import start_here_hint
+
+    hint = start_here_hint()
+    if hint:
+        print()
+        print(hint)
 
     print()
     title = "Available models"
@@ -12119,7 +12528,10 @@ def models_command(args):
         for name, target in sorted(user_aliases.items()):
             print(f"  {name} -> {target}")
     print()
-    _print_next_step()
+    if hint:
+        print(hint)
+    else:
+        _print_next_step()
 
 
 def _format_pull_duration(seconds: float) -> str:
@@ -13180,7 +13592,15 @@ def pull_command(args):
         require_pins,
         resolve_product_paths,
     )
+    from .models.deepseek_v41_native.artifacts_1214 import is_flash_1214
 
+    if is_flash_1214(primary_repo):
+        _prefetch_flash_1214(
+            force_disk_check=getattr(args, "force_disk_check", False),
+            report_cached=True,
+        )
+        _print_pull_next_step(primary_args, primary_repo, profile)
+        return
     artifact = product_artifact(primary_repo)
     if artifact is not None and artifact.draft_subfolder:
         require_pins(artifact)  # Pull never accepts a local qualification override.
@@ -13190,6 +13610,7 @@ def pull_command(args):
             revision_override=artifact.target_revision,
         )
         resolve_product_paths(artifact, allow_local=False)
+        _print_pull_next_step(primary_args, primary_repo, profile)
         return
 
     mtp_plan = _automatic_mtp_sidecar_plan(primary_args, allow_deferred=True)
@@ -13400,6 +13821,32 @@ def pull_command(args):
 
     if guidance := draft_only_conflict(primary_repo):
         print(f"\n  Download complete. {guidance}")
+    else:
+        _print_pull_next_step(primary_args, primary_repo, profile)
+
+
+def _print_pull_next_step(primary_args, primary_repo: str, profile) -> None:
+    """Print the one follow-up command after pulling a catalog chat model.
+
+    Only built-in text aliases qualify: a user alias or bare repo can point
+    at an embedding, audio, or draft model that ``chat`` cannot run.
+    """
+    try:
+        if not sys.stdout.isatty():
+            return
+        from rapid_mlx.model_aliases import draft_only_conflict, list_profiles
+
+        display_name = getattr(primary_args, "_original_alias", None) or primary_repo
+        catalog_profile = list_profiles().get(display_name)
+        if (
+            catalog_profile is None
+            or (getattr(catalog_profile, "modality", "text") or "text") != "text"
+            or draft_only_conflict(primary_repo)
+        ):
+            return
+    except Exception:
+        return
+    print(f"\nNext: rapid-mlx chat {display_name}")
 
 
 _ROOT_CHECKPOINT_SUFFIXES = frozenset({".safetensors", ".gguf", ".npz", ".bin"})
@@ -13837,6 +14284,7 @@ def _spawn_chat_server(
     disable_disk_caches: bool = False,
     disable_model_downloads: bool = False,
     force_disk_check: bool = False,
+    no_preflight: bool = False,
     log_target: str | None = None,
 ) -> tuple[object, str]:
     """Spawn a `serve` subprocess on an ephemeral port for chat REPL use.
@@ -13904,6 +14352,12 @@ def _spawn_chat_server(
         cmd.append("--disable-model-downloads")
     if force_disk_check:
         cmd.append("--force-disk-check")
+    if no_preflight:
+        # ``chat --no-preflight`` must reach the spawned server too: the
+        # child re-runs the catalog admission gate for ``serve``, and
+        # without the flag it would refuse an enforced-floor alias the
+        # parent already let through.
+        cmd.append("--no-preflight")
     if context_length is not None:
         cmd.extend(["--context-length", str(context_length)])
     log = open(log_path, "w") if log_target is None else None  # noqa: SIM115 — kept open for proc lifetime
@@ -14768,6 +15222,8 @@ def chat_command(args):
         server_spawn_kwargs["disable_disk_caches"] = True
     if getattr(args, "disable_model_downloads", False):
         server_spawn_kwargs["disable_model_downloads"] = True
+    if getattr(args, "no_preflight", False):
+        server_spawn_kwargs["no_preflight"] = True
     if server_log_target is not None:
         server_spawn_kwargs["log_target"] = server_log_target
     # Tracks every spawned server (initial + every /model candidate) so
@@ -15059,6 +15515,17 @@ def chat_command(args):
         except (RuntimeError, TimeoutError) as e:
             print(f"\n  {RED}Failed to start server:{RESET} {e}")
             sys.exit(1)
+        import contextlib
+
+        # The first-run hint marker must never break a chat.
+        with contextlib.suppress(Exception):
+            from rapid_mlx.onboarding import record_serve_success
+            from rapid_mlx.runtime.optional_runtime import (
+                _running_in_desktop_sidecar,
+            )
+
+            if not _running_in_desktop_sidecar():
+                record_serve_success()
         print(f"  {GREEN}✓ Ready.{RESET}\n")
 
     # When attaching without an explicit model, trust the server's advertised
@@ -15172,9 +15639,11 @@ def chat_command(args):
     # truncates the response — producing zero usable output for a brand-new
     # user. ``--think`` opts back in for users who explicitly want to see
     # reasoning traces; ``--no-think`` is preserved as the legacy form.
-    extra: dict = {}
-    if not args.think:
-        extra["enable_thinking"] = False
+    #
+    # ``--think`` sends an explicit True: with the field omitted the server
+    # treats a plain chat turn as having no thinking preference and turns
+    # reasoning off itself, so the flag would do nothing.
+    extra: dict = {"enable_thinking": bool(args.think)}
 
     import time
 
@@ -15347,7 +15816,16 @@ def chat_command(args):
         #     swap when the user opted into AUTO_PULL or is on non-TTY
         #     stdin. ``confirm_or_abort`` self-skips again internally
         #     but skipping ``estimate_repo_size_bytes`` saves the wait.
-        if "/" in resolved and not os.path.exists(resolved):
+        from .models.deepseek_v41_native.artifacts_1214 import is_flash_1214
+
+        if is_flash_1214(resolved):
+            if not _admit_flash_1214_switch():
+                print(
+                    f"  {YELLOW}Model switch cancelled{RESET} "
+                    f"{DIM}(previous server still running).{RESET}\n"
+                )
+                return
+        elif "/" in resolved and not os.path.exists(resolved):
             _auto_yes = env_truthy("RAPID_MLX_AUTO_PULL")
             _interactive = sys.stdin.isatty()
             if not _auto_yes and _interactive:
@@ -15760,8 +16238,13 @@ def info_command(args):
         name = resolved
 
     from rapid_mlx.models.deepseek_v41_native.artifacts import is_product_target
+    from rapid_mlx.models.deepseek_v41_native.artifacts_1214 import (
+        flash_1214_cache_status,
+        is_flash_1214,
+    )
 
-    is_v41_product = is_product_target(name)
+    flash_1214 = is_flash_1214(name)
+    is_v41_product = is_product_target(name) or flash_1214
     cfg = None if is_v41_product else detect_model_config(name)
     print()
     if is_v41_product:
@@ -15779,11 +16262,15 @@ def info_command(args):
     from rapid_mlx._download_gate import _format_size, estimate_repo_size_bytes
     from rapid_mlx.model_sizes import is_listed, size_bytes
 
-    dl_size = size_bytes(name)
-    if dl_size is None and not is_listed(name):
-        dl_size = estimate_repo_size_bytes(name)
+    if flash_1214:
+        dl_size = flash_1214_cache_status().missing_bytes
+    else:
+        dl_size = size_bytes(name)
+        if dl_size is None and not is_listed(name):
+            dl_size = estimate_repo_size_bytes(name)
     if dl_size is not None:
-        print(f"  Download size: ~{_format_size(dl_size)}")
+        estimate = "" if flash_1214 else "~"
+        print(f"  Download size: {estimate}{_format_size(dl_size)}")
         print()
 
     # DFlash eligibility — render the report so users can see which
@@ -15798,7 +16285,13 @@ def info_command(args):
         print("  No pattern matched — runtime probe will run when the model loads.")
         print()
     if not getattr(args, "json", False):
-        _print_next_step(original_alias)
+        from rapid_mlx.first_run import offer_first_chat, start_here_hint
+
+        if hint := start_here_hint():
+            print(hint)
+            offer_first_chat()
+        else:
+            _print_next_step(original_alias)
 
 
 def _print_next_step(alias: str | None = None) -> None:
@@ -15838,6 +16331,19 @@ def _print_next_step(alias: str | None = None) -> None:
 
 def _format_v41_product_info(model_name: str) -> str:
     """Render the truthful contract for the dedicated V4.1 product lane."""
+    from .models.deepseek_v41_native.artifacts_1214 import (
+        FLASH_1214_MIN_MEMORY_GB,
+        is_flash_1214,
+    )
+    from .models.deepseek_v41_native.http_1214 import MAX_INPUT_TOKENS
+
+    flash_1214 = is_flash_1214(model_name)
+    input_limit = MAX_INPUT_TOKENS if flash_1214 else 8192
+    floor = FLASH_1214_MIN_MEMORY_GB if flash_1214 else 224
+    hardware = "Apple Silicon" if flash_1214 else "256 GB Apple Silicon"
+    tools = (
+        "tool calling supported; MCP not qualified" if flash_1214 else "not qualified"
+    )
     inner = 60
 
     def _row(text: str) -> str:
@@ -15848,13 +16354,13 @@ def _format_v41_product_info(model_name: str) -> str:
             "┌" + "─" * (inner + 2) + "┐",
             _row(f"Model: {model_name}"),
             _row("─" * inner),
-            _row("Status       : ⚠ experimental; 256 GB Apple Silicon"),
+            _row(f"Status       : ⚠ experimental; {hardware}"),
             _row("Architecture : DeepSeek V4.1 MoE; native MLX runtime"),
             _row("Decode       : target-authoritative DSpark K4; greedy"),
             _row("Serving      : single-worker serial OpenAI chat"),
-            _row("Limits       : 8,192 input / 4,096 output tokens"),
-            _row("Memory gate  : hard refusal below 224 GiB unified memory"),
-            _row("Tools / MCP  : not qualified"),
+            _row(f"Limits       : {input_limit:,} input / 4,096 output tokens"),
+            _row(f"Memory gate  : hard refusal below {floor} GiB unified memory"),
+            _row(f"Tools / MCP  : {tools}"),
             "└" + "─" * (inner + 2) + "┘",
         ]
     )
@@ -16079,6 +16585,38 @@ def _agent_setup_retry_command(args, agent_name: str, base_url: str) -> str:
     return " ".join(parts)
 
 
+def _background_after_setup(requested_model, base_url, model_id) -> None:
+    """Install the local background service only for a loopback setup URL."""
+    from urllib.parse import urlparse
+
+    from rapid_mlx.background_agent import after_setup
+
+    try:
+        parsed = urlparse(base_url or "")
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        return
+    final = model_id if model_id not in (None, "", "default") else None
+    after_setup(requested_model or final, port or 8000, print)
+
+
+def background_command(args) -> None:
+    import json
+
+    from rapid_mlx.background_agent import describe, status, stop
+
+    if args.background_action == "status":
+        info = status()
+        if args.json:
+            print(json.dumps(info))
+        else:
+            print("\n".join(describe(info)))
+        return
+    print(stop())
+
+
 def agents_command(args):
     """List, configure, and test agent integrations."""
     from rapid_mlx.agents import get_profile, list_profiles
@@ -16229,10 +16767,8 @@ def agents_command(args):
         context_length = None
         cfg = profile.get_config_for_version(args.agent_version)
         needs_ctx = bool(cfg.template and "{context_length}" in cfg.template)
-        # Claude Code does not expose the context window in its static profile
-        # template, but its first-class settings plan uses the live value to
-        # avoid an unknown-local-model fallback warning.
-        if profile.name == "claude-code":
+        # These profiles write their model window in the setup plan.
+        if profile.name in {"claude-code", "continue"}:
             needs_ctx = True
 
         offline = False
@@ -16358,8 +16894,7 @@ def agents_command(args):
         # Cline, Claude Code, Continue, DSH, pi and Qwen Code have first-class setup
         # flows. They verify server readiness, preview an exact diff, require
         # consent, back up existing config, and write atomically. The generic
-        # profile writer below still lacks the diff/consent/backup half, but
-        # it does honour --dry-run, so a preview never writes on either path.
+        # profile writer below honours --dry-run without a consent prompt.
         if profile.name in FIRST_CLASS_SETUP_AGENTS:
             from rapid_mlx.agents.setup import (
                 apply_setup_plan,
@@ -16380,6 +16915,8 @@ def agents_command(args):
 
                 supports_reasoning = fetch_reasoning_support(base_url, model_id)
 
+            from rapid_mlx.launch._common import ConfigMergeError
+
             try:
                 plan = build_setup_plan(
                     profile.name,
@@ -16390,6 +16927,9 @@ def agents_command(args):
                     emit_telemetry=not args.dry_run,
                     agent_version=args.agent_version,
                 )
+            except ConfigMergeError as exc:
+                print(f"  {exc}")
+                sys.exit(1)
             except (OSError, ValueError) as exc:
                 print(f"\n  {profile.display_name} setup failed: {exc}")
                 print(
@@ -16441,6 +16981,7 @@ def agents_command(args):
                     os.environ.get("RAPID_MLX_API_KEY"),
                 ):
                     print(f"  {note}")
+            _background_after_setup(requested_model, base_url, model_id)
             print()
             return
 
@@ -16455,6 +16996,9 @@ def agents_command(args):
             dry_run=args.dry_run,
             **({"server_state": "not_running"} if offline else {}),
         )
+        if summary.startswith("Cannot configure OpenCode:"):
+            print(f"  {summary}")
+            sys.exit(1)
         if summary.startswith("Cannot"):
             print(f"\n  {profile.display_name} setup failed.")
             print(f"  {summary}")
@@ -16498,6 +17042,7 @@ def agents_command(args):
             from rapid_mlx.agents.server_hint import not_running_lines
 
             print("\n".join(not_running_lines(profile, base_url, model_id)))
+        _background_after_setup(requested_model, base_url, model_id)
         print()
         return
 
@@ -17231,7 +17776,21 @@ def _parse_args_with_share_passthrough(
     args = parser.parse_args(raw_argv)
     args._passthrough = []
     args._prefill_step_size_explicit = _argv_sets_prefill_step_size(raw_argv)
+    _apply_ssd_offload_flag(args)
     return args
+
+
+def _apply_ssd_offload_flag(args) -> None:
+    """Turn ``serve --ssd-offload`` into the loader switch before any check.
+
+    The environment carries the choice into memory admission, the model
+    loader, and spawned runner processes alike. Absent the flag, nothing
+    changes: SSD mode is never chosen automatically.
+    """
+    if getattr(args, "ssd_offload", False):
+        from .byom.preflight import SSD_OFFLOAD_ENV
+
+        os.environ[SSD_OFFLOAD_ENV] = "1"
 
 
 def _argv_sets_prefill_step_size(raw_argv: list[str]) -> bool:
@@ -17340,6 +17899,11 @@ def _print_unhandled_start_failure(exc: BaseException) -> None:
         and exc.__cause__ is None
         and exit_reason_for(exc) == "exception"
     ):
+        from rapid_mlx.local_serve_diagnostics import startup_lines_shown
+
+        if startup_lines_shown():
+            # The cause and its next step are already on screen.
+            return
         print(
             f"\n  Error: Server startup exited before listening (exit {exc.code}).",
             file=sys.stderr,
@@ -17549,7 +18113,13 @@ def main(*, _supervise=False):
             if flag == "help" and not any(
                 token in subparsers.choices for token in sys.argv[1:]
             ):
-                _print_next_step()
+                from rapid_mlx.first_run import start_here_hint
+
+                if hint := start_here_hint():
+                    print()
+                    print(hint)
+                else:
+                    _print_next_step()
         raise
     if args.command == "jobs":
         from rapid_mlx.control.protocol import jobs_command
@@ -17883,6 +18453,8 @@ def main(*, _supervise=False):
         from rapid_mlx.model_load_errors import InvalidModelConfig
         from rapid_mlx.user_aliases import UserAliasError
 
+        args.model = _alias_in_canonical_case(args.model)
+
         resolved = args.model
         validating_local_model = False
         try:
@@ -17925,6 +18497,8 @@ def main(*, _supervise=False):
                 from rapid_mlx.local_models import flush_serve_startup_notes
 
                 flush_serve_startup_notes(args)
+                if _print_tag_suffix_help(supplied_model, file=sys.stderr):
+                    raise SystemExit(1) from exc
                 if isinstance(exc, InvalidModelConfig):
                     from rapid_mlx.local_serve_diagnostics import startup_error_lines
 
@@ -17958,7 +18532,7 @@ def main(*, _supervise=False):
                     print(f"\n  Cause: {cause}\n  Next step: {step}", file=sys.stderr)
                 else:
                     print(f"\n  Cause: {cause}", file=sys.stderr)
-            else:
+            elif not _print_tag_suffix_help(supplied_model, file=sys.stderr):
                 message = local_model_failure_message(
                     supplied_model, exc, include_supplied_path=True
                 )
@@ -17977,7 +18551,17 @@ def main(*, _supervise=False):
                     f"  Note: ./{args.model} is not a model folder; using the "
                     f"catalog alias (pass ./{args.model} to force the local path)."
                 )
-            print(f"  Alias: {args.model} → {resolved}")
+            # ``chat --base-url``/``--port`` without a model talks to whatever
+            # the running server serves; naming the starter alias here would
+            # announce a model that this session never uses.
+            attaches_with_default_model = getattr(
+                args, "_model_was_explicit", True
+            ) is False and bool(
+                getattr(args, "base_url", None)
+                or getattr(args, "port", None) is not None
+            )
+            if not attaches_with_default_model:
+                print(f"  Alias: {args.model} → {resolved}")
             args._original_alias = args.model
             args.model = resolved
         elif "/" not in args.model and not os.path.exists(args.model):
@@ -18021,13 +18605,15 @@ def main(*, _supervise=False):
                 # local directory, not an audio alias — fail fast with
                 # suggestions instead of letting the request hit
                 # HuggingFace and 404 with a 30-line stack trace.
-                print(
-                    f"\n  Error: '{args.model}' is not a known alias or HuggingFace path.",
-                    file=sys.stderr if args.command == "pull" else sys.stdout,
-                )
-                _print_unknown_model_help(
-                    args.model, full_path_example="mlx-community/Qwen3.5-9B-4bit"
-                )
+                out = sys.stderr if args.command == "pull" else sys.stdout
+                if not _print_tag_suffix_help(args.model, file=out):
+                    print(
+                        f"\n  Error: '{args.model}' is not a known alias or HuggingFace path.",
+                        file=out,
+                    )
+                    _print_unknown_model_help(
+                        args.model, full_path_example="mlx-community/Qwen3.5-9B-4bit"
+                    )
                 from huggingface_hub.errors import HFValidationError
 
                 _serve_usage_exit(1, cause=HFValidationError("Unknown model alias"))
@@ -18099,6 +18685,13 @@ def main(*, _supervise=False):
                 exit_exc._rapid_mlx_serve_failure_reported = True  # type: ignore[attr-defined]
                 raise exit_exc from exc
 
+    from .models.deepseek_v41_native.artifacts_1214 import (
+        FLASH_1214_ALIAS,
+        is_flash_1214,
+    )
+
+    _v41_flash_1214 = is_flash_1214(getattr(args, "model", None))
+
     # Bring-your-own-model preflight: an uncataloged repo or local path that
     # provably cannot run here (GGUF/.bin-only, unsupported architecture, too
     # big for this Mac) stops BEFORE the size gate and any download. Silent for
@@ -18129,6 +18722,7 @@ def main(*, _supervise=False):
     # user hook, a doctor self-probe, or some future hub helper) does
     # NOT inherit the bypass. Codex round-2 BLOCKING #2.
     _chat_spawn_child = os.environ.pop("RAPID_MLX_CHAT_SPAWN", "") == "1"
+    _parent_admitted_flash_1214 = os.environ.pop(_FLASH_1214_ADMITTED_ENV, "")
 
     _GATED_COMMANDS = {"chat", "run", "serve", "pull", "bench"}
     # Attached client (chat/bench pointed at an existing server via
@@ -18140,7 +18734,40 @@ def main(*, _supervise=False):
     _attached_remote = getattr(args, "command", None) in {"chat", "run", "bench"} and (
         getattr(args, "base_url", None) or getattr(args, "port", None) is not None
     )
+    # Catalog memory admission BEFORE the download consent gate (#6222):
+    # chat/run/bench can trigger a first-time download of a large catalog
+    # model, so a Mac that cannot load the alias must be refused before the
+    # user is asked to consent to the transfer — not after. Attached-client
+    # invocations (--base-url/--port) name a remote model and are exempt,
+    # mirroring the consent gate below; a chat invocation with no explicit
+    # model picks a locally-fitting one and is handled inside
+    # ``_check_catalog_memory_fit``.
     if (
+        getattr(args, "command", None) in ("chat", "run", "bench")
+        and not _attached_remote
+        and not _chat_spawn_child
+    ):
+        from rapid_mlx.byom.preflight import _check_catalog_memory_fit
+
+        _check_catalog_memory_fit(args)
+    if args.command in _GATED_COMMANDS and _v41_flash_1214 and not _attached_remote:
+        from ._download_gate import confirm_or_abort
+
+        missing = _flash_1214_missing_bytes()
+        if missing and not _chat_spawn_child:
+            confirm_or_abort(
+                FLASH_1214_ALIAS,
+                missing,
+                threshold_bytes=1,
+                suggest_pull=args.command != "pull",
+            )
+        if _parent_admitted_flash_1214.isdigit():
+            # Started by a command that already showed the download: its
+            # amount stands, whatever this process measures now.
+            _admit_flash_1214_download(int(_parent_admitted_flash_1214))
+        elif not _chat_spawn_child:
+            _admit_flash_1214_download(missing)
+    elif (
         getattr(args, "command", None) in _GATED_COMMANDS
         and hasattr(args, "model")
         and args.model
@@ -18299,7 +18926,13 @@ def main(*, _supervise=False):
         target = getattr(args, "subcommand", None)
         if not target:
             parser.print_help()
-            _print_next_step()
+            from rapid_mlx.first_run import start_here_hint
+
+            if hint := start_here_hint():
+                print()
+                print(hint)
+            else:
+                _print_next_step()
         elif target in subparsers.choices:
             subparsers.choices[target].print_help()
         else:
@@ -18363,6 +18996,8 @@ def main(*, _supervise=False):
         from rapid_mlx.doctor.cli import doctor_command  # pragma: no cover
 
         doctor_command(args)
+    elif args.command == "background":
+        background_command(args)
     elif args.command == "telemetry":
         telemetry_command(args)
     elif args.command == "feedback":

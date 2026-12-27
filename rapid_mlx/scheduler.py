@@ -19,7 +19,9 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from itertools import chain, islice
 from types import MemberDescriptorType
 from typing import Any, cast
 
@@ -168,6 +170,7 @@ from .hybrid_state_checkpoints import (  # noqa: E402
 )
 from .lattice.scheduling import skip_prefix_boundary
 from .memory_cache import (  # noqa: E402
+    TIER_SUFFIX,
     MemoryAwarePrefixCache,
     MemoryCacheConfig,
     _cache_has_non_trimmable,
@@ -179,6 +182,14 @@ from .pflash import (
     PFlashConfig,
     compress_request_tokens,
     threshold_basis_fallback_reason,
+)
+from .prefill_parking import (
+    can_park_prefills,
+    install_prefill_parking,
+    park_prefill,
+    parked_rows,
+    resume_prefill,
+    split_unread_segment,
 )
 from .prefix_cache import (
     BlockAwarePrefixCache,
@@ -192,6 +203,7 @@ from .repetition_guard import (
     detect_repeated_token_suffix,
 )
 from .request import (
+    GPU_HOLD_ABORT_SIGNAL,
     InferenceAbortedError,
     Request,
     RequestOutput,
@@ -235,6 +247,14 @@ _RECURRENT_CACHE_MATERIALIZE_INTERVAL = 8
 # ~150× below the 499000-handle ceiling — only UNBOUNDED chains exhaust Metal.
 _RECURRENT_MATERIALIZE_HANDLE_BUDGET = 64
 _RECURRENT_MATERIALIZE_MAX_INTERVAL = 64
+# The widened interval assumes an unmaterialized chain costs handles, not
+# bytes. That does not hold for every recurrent layout: measured on a looped
+# hybrid model at a 9k-token context, each decode step left about 125 MB
+# reachable until the next barrier, so a 64-step chain carried 8 GB of
+# working memory that a barrier every 8 steps does not (peak 26.0 GB against
+# 19.5 GB, same decode rate; #6178). Once a chain has grown active memory by
+# this much the barrier fires at the every-8 floor instead of waiting.
+_RECURRENT_MATERIALIZE_BYTE_BUDGET = 512 * 1024 * 1024
 # Consecutive realize-failures of the per-step output chain (issue #2834) that
 # must be tolerated as a transient/missing-surface before the lane escalates.
 # A persistent failure means the very chain this barrier exists to bound is
@@ -358,6 +378,9 @@ _PREFILL_TILE_ROWS = 32
 _PREFILL_COST_SAMPLES = 4
 _PREFILL_COST_MIN_TOKENS = 32
 _PREFILL_COST_COLD_ROW_TOKENS = 256
+# GPU-hold bound: the chunk a long-context prefill starts with before any
+# chunk has been timed.
+_PREFILL_HOLD_COLD_CHUNK_TOKENS = 512
 # Agent-session prefix policy (docs/engineering/decisions/
 # 2026-09-27-agent-session-prefix-cache.md).
 #
@@ -388,6 +411,23 @@ _PREFILL_ATTENTION_SCORE_COPIES = 8
 # 6.22 GB vs 6.29 GB peak growth from admission (two rows: 12.35 vs 12.04 GB).
 # Step peak - active misses persistent non-KV growth (~0.2 GB at 49k).
 _PREFILL_WORKSPACE_MEASURED_HEADROOM = 1.25
+# Longer prompt chunks beside live decode while several long prompts wait.
+# M4 Pro 48 GB, 35B MoE, one writer and two 8k prompts: 500 ms chunks finished
+# all three in 55 s, 1,000 ms chunks in 50 s.
+_DECODE_STALL_BACKLOG_FACTOR = 2
+# Others may read this many times a prompt's own length before it; after that
+# it is not passed again, so what goes ahead at most doubles its read.
+_PREFILL_PASS_LIMIT = 1
+# Smallest chunk used to make a prompt fit beside the kept conversations.
+# M4 Pro 48 GB, 35B MoE, 24k prompt: 2048 rows read it in 41.1 s with 35.4 GB
+# at the peak, 1024 in 42.3 s with 34.1 GB, 512 in 44.7 s with 33.3 GB.
+_PREFILL_KEEP_CACHE_CHUNK = 512
+# Longest the engine waits for an evicted conversation to be written to disk.
+_SPILL_FLUSH_SECONDS = 2.0
+# Queued requests looked at when counting them.
+_LONG_PROMPT_QUEUE_SCAN = 32
+# Measured prefill shapes kept per model for pricing a prefill that runs alone.
+_PREFILL_SHAPE_SAMPLES_MAX = 32
 
 
 @dataclass
@@ -754,8 +794,9 @@ class SchedulerConfig:
     # a decoding request waits a whole chunk between tokens while a long
     # prompt prefills next to it. While at least one row is decoding, the
     # chunk is capped so its predicted time stays near this target; an
-    # uncontended prefill keeps the configured chunk. ``0`` disables the
-    # bound. Appended for positional callers.
+    # uncontended prefill keeps the configured chunk. The target is doubled
+    # while several long prompts are backed up. ``0`` disables the bound.
+    # Appended for positional callers.
     decode_stall_target_ms: float = 500.0
     # Smallest chunk the cost estimate may select (per prefilling row). The
     # last chunk before a grid position can still be shorter.
@@ -764,7 +805,44 @@ class SchedulerConfig:
     # Appended to preserve positional callers; explicit depths bypass the lattice.
     mtp_depth_explicit: bool = False
 
+    # GPU-hold bound for long-context prefill. One prompt chunk is one
+    # uninterrupted stretch of GPU work whose time grows with the context
+    # already in the cache, and macOS stops GPU work that holds the device
+    # too long on a machine that is also driving a display. Smaller chunks
+    # cost throughput (about a quarter at 137k tokens on an M3 Ultra), so the
+    # bound arms only after the server has seen that stop once. From then on,
+    # past ``adaptive_prefill_min_tokens``, the chunk is halved until its
+    # predicted time, from the last timed chunk, is near this target (never
+    # below ``adaptive_prefill_min_chunk_size``). ``0`` disables the bound.
+    # Appended for positional callers.
+    prefill_gpu_hold_target_ms: float = 1000.0
+
+    # ``None`` picks the size from the free disk space (the ``serve`` default).
+    prefix_cache_disk_gb: float | None = 0.0
+    # Resolved by the loaded engine from its pinned persistence identity.
+    prefix_cache_snapshot_dir: str | None = None
+
+    # Decode rounds to run after a prompt chunk before the next one, while a
+    # row is decoding. ``BatchGenerator.next()`` alternates one decode step
+    # with one chunk, so without this a decoding request gets a single token
+    # per chunk for as long as its neighbours prefill. ``0`` disables it.
+    # Appended for positional callers.
+    prefill_decode_interval: int = 8
+
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.prefill_decode_interval, bool)
+            or not isinstance(self.prefill_decode_interval, int)
+            or self.prefill_decode_interval < 0
+        ):
+            raise ValueError("prefill_decode_interval must be an integer >= 0")
+        if (
+            isinstance(self.prefill_gpu_hold_target_ms, bool)
+            or not isinstance(self.prefill_gpu_hold_target_ms, (int, float))
+            or not math.isfinite(self.prefill_gpu_hold_target_ms)
+            or self.prefill_gpu_hold_target_ms < 0
+        ):
+            raise ValueError("prefill_gpu_hold_target_ms must be finite and >= 0")
         if (
             isinstance(self.shared_prefix_wait_tokens, bool)
             or not isinstance(self.shared_prefix_wait_tokens, int)
@@ -2820,7 +2898,7 @@ def _install_mtp_vendored(
         The singleton verifier owns the generation batch exclusively, so a
         request that arrives a moment after another used to wait for that
         whole generation.  At a token boundary the owner's target cache holds
-        exactly ``prompt + emitted[:-1]``: a prefix-cache hit whose remaining
+        exactly ``prompt + output[:-1]``: a prefix-cache hit whose remaining
         prompt is the last emitted token.  mlx-lm resumes that without replay
         -- its prompt step feeds the token and samples the next one -- so the
         owner can join the waiting requests in one batch.  A request that is
@@ -2843,7 +2921,12 @@ def _install_mtp_vendored(
             request_id = uid_to_request_id.get(owner)
             request = requests.get(request_id) if request_id is not None else None
         prompt_ids = getattr(request, "prompt_token_ids", None)
-        if emitted < 1 or remaining < 1 or not prompt_ids:
+        # ``emitted`` and ``remaining`` are relative to this row: a resumed
+        # row restarts its count at zero with the budget that was left.  The
+        # cache is not: it keeps every token since the original prompt, which
+        # only the request's own output record counts.
+        output_ids = getattr(request, "output_token_ids", None)
+        if emitted < 1 or remaining < 1 or not prompt_ids or not output_ids:
             return False
         # The verifier launches its next draft chain before yielding a
         # round's last token, consuming request-local RNG keys.  A seeded
@@ -2861,9 +2944,9 @@ def _install_mtp_vendored(
             logger.debug("[MTP-vendored] singleton cache extract refused: %s", exc)
             return False
         # Fail closed unless the cache provably ends at the boundary: every
-        # positional (attention) layer holds exactly prompt + emitted - 1
+        # positional (attention) layer holds exactly prompt + output - 1
         # positions, and there is at least one such layer to check.
-        expected_offset = len(prompt_ids) + emitted - 1
+        expected_offset = len(prompt_ids) + len(output_ids) - 1
         offsets = _positional_offsets(cache)
         if not offsets or any(
             isinstance(offset, bool)
@@ -2996,6 +3079,7 @@ def _config_vetted_mtp_supports_spec_decode(model_type: str | None) -> bool:
         "qwen3_5_moe",
         "hy_v3",
         "qwen4_exp",
+        "qwen4_moe",
         "gemma4",
         "gemma4_unified",
     }
@@ -4448,6 +4532,9 @@ class Scheduler:
     # a deep low-batch chain materializes immediately when concurrency rises
     # instead of waiting for the next global-step multiple.
     _recurrent_chain_depth = 0
+    # Metal active memory right after the last barrier, or ``None`` before the
+    # first one: the baseline the chain's byte growth is measured against.
+    _recurrent_chain_base_bytes: int | None = None
     # Consecutive realize-failures of the per-step decode output chain (issue
     # #2834). Reset on success; when it reaches
     # ``_RECURRENT_OUTPUT_CHAIN_FAILURE_LIMIT`` the lane escalates rather than
@@ -4547,6 +4634,7 @@ class Scheduler:
         # so the first decode step arms the barrier (materializes any
         # prefill-inherited recurrent graph) — see the class-level comment.
         self._recurrent_chain_depth = 0
+        self._recurrent_chain_base_bytes = None
         self._recurrent_prev_running = 0
 
         # Mapping between our request IDs and BatchGenerator UIDs
@@ -4784,6 +4872,7 @@ class Scheduler:
                     # #1103: bounded trim-free hybrid reuse (0 = #1075 policy).
                     hybrid_reuse_max_entries=self.config.hybrid_cache_entries,
                     min_memory_bytes=session_floor,
+                    disk_gb=self.config.prefix_cache_disk_gb,
                 )
                 # R15-P1 (task #303): radix-tree prefix-cache index.
                 # Constructed when ``prefix_cache_index == "radix"`` and
@@ -4801,10 +4890,13 @@ class Scheduler:
                             "falling back to hash index"
                         )
                         radix_idx = None
+                snapshot_dir = self.config.prefix_cache_snapshot_dir
                 self.memory_aware_cache = MemoryAwarePrefixCache(
                     model=model,
                     config=cache_config,
                     radix_index=radix_idx,
+                    # Legacy .tier directories could mix numerical laws.
+                    disk_dir=snapshot_dir + TIER_SUFFIX if snapshot_dir else None,
                 )
                 logger.info(
                     f"Memory-aware cache enabled: "
@@ -4954,6 +5046,12 @@ class Scheduler:
         self._last_adaptive_prefill_size = self.config.prefill_step_size
         self._adaptive_prefill_protected_chunks = 0
         self._adaptive_prefill_reduced_chunks = 0
+        # (seconds per row-token, prompt length) of the last timed chunk, and
+        # the prompt length of the chunk being dispatched.
+        self._prefill_hold_sample: tuple[float, int] | None = None
+        self._prefill_hold_context = 0
+        self._prefill_hold_chunk_size: int | None = None
+        self._prefill_hold_armed = False
         self._shared_prefix_waits = 0
         # Recent prefill cost samples (seconds per row-token) feeding the
         # decode-stall bound; kept for the scheduler's lifetime so a
@@ -4961,6 +5059,7 @@ class Scheduler:
         self._prefill_cost_samples: deque[float] = deque(maxlen=_PREFILL_COST_SAMPLES)
         self._decode_stall_chunk_size: int | None = None
         self._decode_stall_bounded_chunks = 0
+        self._decode_rounds_before_prefill = 0
         from .memory_budget import model_weights_bytes
 
         self._model_weights_bytes = model_weights_bytes(self.model)
@@ -5554,6 +5653,8 @@ class Scheduler:
 
             if install_batchgen_fastpath(bg):
                 logger.info("Batch generator unpadded admission fast path enabled")
+            if hasattr(bg, "_currently_processing"):
+                install_prefill_parking(bg)
 
         from .execution_reference import observe_plain_steps
 
@@ -5582,6 +5683,12 @@ class Scheduler:
         # ``__new__`` + a stub config (bypassing __init__), so these attributes
         # may be absent — treat missing as "no live quantization".
         self._live_kv_quant: tuple[int, int] | None = None
+        # A quantized prefix entry can be handed to a request as its live cache
+        # only while both use the same packed format; cleared first so a failed
+        # install cannot leave the previous generator's format behind.
+        prefix_store = getattr(self, "memory_aware_cache", None)
+        if prefix_store is not None:
+            prefix_store.live_quantization = None
         if (
             getattr(self.config, "kv_cache_quantization", False)
             and not getattr(self.config, "kv_cache_turboquant", None)
@@ -5613,6 +5720,8 @@ class Scheduler:
                     "Live continuous-batching cache stays bf16; upgrade mlx-lm "
                     "to quantize it."
                 )
+        if prefix_store is not None:
+            prefix_store.live_quantization = self._live_kv_quant
 
         # Server-side wiring for ``--speculative-config '{"method":"mtp"}'``.
         # This installs the vendored PR #990 ``mtp_generate_step`` hot
@@ -5974,7 +6083,15 @@ class Scheduler:
         """
         cap = self._resolve_metal_cap_bytes()
         mac = self.memory_aware_cache
-        if cap <= 0 or mac is None or not mac._entries:  # noqa: SLF001
+        if cap <= 0 or mac is None:
+            return 0
+        if cohort_need is None and can_park_prefills(
+            getattr(self, "batch_generator", None)
+        ):
+            # Admission prices this prompt against the memory left then, and
+            # first tries a smaller chunk.
+            return 0
+        if getattr(mac, "_disk_tier", None) is None and not mac._entries:  # noqa: SLF001
             return 0
         footprint = self._prefill_reclaim_footprint()
         if footprint is None and cohort_need is None:
@@ -5998,8 +6115,9 @@ class Scheduler:
         evicted = 0
         active = self._current_metal_active_bytes()
         while active + need >= threshold and evicted < 64:
-            if not self._evict_one_prefix_cache_entry():
+            if not self._evict_one_prefix_cache_entry(spill=True):
                 break
+            self._flush_prefix_cache_spills()
             evicted += 1
             self.num_prefix_cache_pressure_evictions += 1
             # Removing the CacheEntry only drops its Python references. MLX
@@ -6402,7 +6520,11 @@ class Scheduler:
                                 cast(Any, teardown)()
                             except Exception as exc:
                                 logger.debug("Error retiring generator hook: %s", exc)
-                    for name in ("_unprocessed_sequences", "_currently_processing"):
+                    for name in (
+                        "_unprocessed_sequences",
+                        "_currently_processing",
+                        "_parked_prefills",
+                    ):
                         owned_queue = _owned_attr(generator, name)
                         queue = owned_queue[1] if owned_queue is not None else None
                         if queue is not None:
@@ -6421,7 +6543,7 @@ class Scheduler:
                         try:
                             # Replace containers, never mutate shared cache layers:
                             # valid prefix entries may still own those layers.
-                            for field in (
+                            for attr_name in (
                                 "prompt_cache",
                                 "tokens",
                                 "uids",
@@ -6435,11 +6557,11 @@ class Scheduler:
                                 "_num_tokens",
                                 "_matcher_states",
                             ):
-                                _replace_attr(batch, field, [])
-                            for field in ("_current_tokens", "_next_tokens"):
-                                _replace_attr(batch, field, None)
-                            for field in ("_step", "next", "filter"):
-                                _take_attr(batch, field)
+                                _replace_attr(batch, attr_name, [])
+                            for attr_name in ("_current_tokens", "_next_tokens"):
+                                _replace_attr(batch, attr_name, None)
+                            for attr_name in ("_step", "next", "filter"):
+                                _take_attr(batch, attr_name)
                         except Exception as exc:
                             logger.debug(
                                 "Error clearing retired generator batch: %s", exc
@@ -6465,6 +6587,7 @@ class Scheduler:
             self._recurrent_output_chain_batch = None
             self._recurrent_output_chain_failures = 0
             self._recurrent_chain_depth = 0
+            self._recurrent_chain_base_bytes = None
             self._recurrent_prev_running = 0
             # Checkpoints are keyed by this generator's UIDs, including during
             # cache-corruption retries and ordinary sampler-driven replacement.
@@ -7226,6 +7349,7 @@ class Scheduler:
             return 0
         configured = max(1, int(getattr(self.config, "prefill_step_size", 2048)))
         if not getattr(self.config, "adaptive_prefill", True):
+            self._dispatch_prefill_step()
             dispatched = self._bound_prefill_chunk_for_decode(configured)
             bg.prefill_step_size = dispatched
             prompt_batch = getattr(bg, "_prompt_batch", None)
@@ -7249,10 +7373,18 @@ class Scheduler:
             self._adaptive_prefill_protected_chunks += 1
             if selected < configured:
                 self._adaptive_prefill_reduced_chunks += 1
+        room_step = self._dispatch_prefill_step()
+        step = min(selected, room_step) if room_step else selected
         # The memory policy above is sticky within one prefill; the decode
-        # bound is not, so it is applied to the dispatched size only and
-        # never recorded as the memory-selected chunk.
-        dispatched = self._bound_prefill_chunk_for_decode(selected)
+        # and GPU-hold bounds are not, so they are applied to the dispatched
+        # size only and never recorded as the memory-selected chunk.
+        self._prefill_hold_context = prompt_tokens
+        dispatched = min(
+            self._bound_prefill_chunk_for_decode(step),
+            self._bound_prefill_chunk_for_gpu_hold(
+                step, prompt_tokens if prompt_tokens >= minimum_prompt else 0
+            ),
+        )
         bg.prefill_step_size = dispatched
         prompt_batch = getattr(bg, "_prompt_batch", None)
         if prompt_batch is not None:
@@ -7297,6 +7429,145 @@ class Scheduler:
         samples = getattr(self, "_prefill_cost_samples", None)
         if samples is not None:
             samples.append(elapsed / tokens)
+        self._prefill_hold_sample = (
+            elapsed / tokens,
+            int(getattr(self, "_prefill_hold_context", 0)),
+        )
+
+    def _next_with_decode_interval(self) -> Any:
+        """Run one ``next()``, deferring its prompt chunk while decode is owed.
+
+        After a chunk runs beside a decoding row, the next
+        ``prefill_decode_interval`` calls only decode. mlx-lm returns after its
+        decode step when the completion batch is full, so a zero capacity for
+        the duration of the call leaves prompt work where it is.
+        """
+        bg: Any = self.batch_generator
+        interval = getattr(self.config, "prefill_decode_interval", 0) or 0
+        held = getattr(self, "_prefill_held_for_memory", False)
+        if interval <= 0 and not held:
+            return bg.next()
+        if held or self._defer_prefill_for_decode(bg):
+            capacity = bg.completion_batch_size
+            bg.completion_batch_size = 0
+            try:
+                return bg.next()
+            finally:
+                # The MTP admission lock may set its own capacity in the call.
+                if bg.completion_batch_size == 0:
+                    bg.completion_batch_size = capacity
+        before = self._prefill_cost_probe()
+        result = bg.next()
+        after = self._prefill_cost_probe()
+        if before is not None and after is not None and after[0] > before[0]:
+            self._decode_rounds_before_prefill = interval
+        return result
+
+    def _defer_prefill_for_decode(self, bg: Any) -> bool:
+        """Whether this call owes its time to the rows already decoding."""
+        remaining = getattr(self, "_decode_rounds_before_prefill", 0)
+        if remaining <= 0:
+            return False
+        processing = getattr(bg, "_currently_processing", ()) or ()
+        if (
+            not len(getattr(bg, "_generation_batch", ()) or ())
+            or getattr(bg, "_mtp_vendored_admission_owner", None) is not None
+            # A fully read prompt starts decoding in this call; holding it
+            # would only delay its first token.
+            or any(len(seq[0]) == 1 and len(seq[0][0]) == 1 for seq in processing)
+        ):
+            self._decode_rounds_before_prefill = 0
+            return False
+        self._decode_rounds_before_prefill = remaining - 1
+        return True
+
+    def _arm_prefill_gpu_hold(self, exc: BaseException) -> None:
+        """Turn the GPU-hold bound on once macOS has stopped a long GPU job."""
+        if GPU_HOLD_ABORT_SIGNAL not in str(exc).lower() or getattr(
+            self, "_prefill_hold_armed", False
+        ):
+            return
+        self._prefill_hold_armed = True
+        logger.warning(
+            "[prefill_gpu_hold] macOS stopped GPU work that held the device "
+            "too long; long-context prompt chunks are now bounded to ~%.0fms",
+            getattr(self.config, "prefill_gpu_hold_target_ms", 0) or 0,
+        )
+
+    def _bound_prefill_chunk_for_gpu_hold(self, selected: int, context: int) -> int:
+        """Halve a long-context chunk until its predicted time nears the target.
+
+        ``context`` is the prompt length of the active prefill, or ``0`` when
+        it is below the long-context threshold. The prediction is the cost of
+        the last timed chunk, scaled up when that chunk belonged to a shorter
+        prompt: attention cost grows with the context a chunk attends to, so
+        a sample from a short request understates a long one. Halving keeps
+        every multiple of ``selected`` a chunk boundary.
+        """
+        target_ms = getattr(self.config, "prefill_gpu_hold_target_ms", 0) or 0
+        floor = max(
+            1, int(getattr(self.config, "adaptive_prefill_min_chunk_size", 256))
+        )
+        armed = getattr(self, "_prefill_hold_armed", False)
+        if not armed or target_ms <= 0 or context <= 0 or selected <= floor:
+            self._prefill_hold_chunk_size = None
+            return selected
+        bg = getattr(self, "batch_generator", None)
+        processing = getattr(bg, "_currently_processing", ()) or ()
+        sample = getattr(self, "_prefill_hold_sample", None)
+        if sample is None:
+            allowed = float(_PREFILL_HOLD_COLD_CHUNK_TOKENS)
+        else:
+            cost, sampled_context = sample
+            cost *= max(1.0, context / max(1, sampled_context))
+            rows = len(processing)
+            queued = getattr(bg, "_unprocessed_sequences", ()) or ()
+            if queued:
+                slots = max(0, int(getattr(bg, "prefill_batch_size", 1)) - rows)
+                rows += min(len(queued), slots)
+            allowed = (target_ms / 1000.0) / (cost * max(1, rows))
+        bounded = selected
+        # Exact halves only, so every size stays a divisor of ``selected``.
+        while bounded > allowed and bounded % 2 == 0 and bounded // 2 >= floor:
+            bounded //= 2
+        size = bounded
+        # A chunk that grows back mid-prompt must not step over a multiple of
+        # ``selected``; stop at the nearest one, as the decode bound does.
+        for item in processing:
+            try:
+                bounded = min(bounded, selected - int(item[1]) % selected)
+            except (IndexError, TypeError, ValueError):
+                continue
+        if size != getattr(self, "_prefill_hold_chunk_size", None):
+            logger.info(
+                "[prefill_gpu_hold] chunk %d -> %d tokens prompt=%d target=%.0fms",
+                selected,
+                size,
+                context,
+                target_ms,
+            )
+            self._prefill_hold_chunk_size = size
+        return bounded
+
+    def _long_prompts_backed_up(self) -> bool:
+        """Whether several long prompts are being read beside live decode.
+
+        Starts when two prompts still have a full chunk unread and lasts until
+        none has, so the last one of a burst is not slowed down again.
+        """
+        full_chunk = max(1, int(getattr(self.config, "prefill_step_size", 2048)))
+        queued = islice(self.waiting, _LONG_PROMPT_QUEUE_SCAN)
+        unread = sum(
+            _prompt_len(request) - request.cached_tokens - done >= full_chunk
+            for request, done in chain(
+                self._prefill_memory_rows(),
+                self._parked_prefill_rows(),
+                ((r, 0) for r in queued),
+            )
+        )
+        if unread != 1:
+            self._long_prompt_backlog = unread > 1
+        return getattr(self, "_long_prompt_backlog", False)
 
     def _bound_prefill_chunk_for_decode(
         self, selected: int, *, extra_rows: int = 0
@@ -7306,7 +7577,9 @@ class Scheduler:
         ``selected`` is the chunk the memory policy would dispatch. While a
         row is decoding, the chunk is sized so that its predicted time, at the
         slowest recently observed per-row-token cost, stays near
-        ``decode_stall_target_ms``. Each sample amortizes the fixed
+        ``decode_stall_target_ms``, or twice that while several long prompts
+        are backed up: small chunks repeat the fixed per-forward cost, and
+        every queued prompt waits for it. Each sample amortizes the fixed
         per-forward cost over its chunk, so the bound settles at the chunk
         whose whole forward meets the target rather than collapsing. Chunks
         still end on the ``selected`` grid, so recurrent-state checkpoints
@@ -7328,10 +7601,13 @@ class Scheduler:
             rows += min(len(queued), slots)
         rows += extra_rows
         if decoding <= 0 or rows <= 0:
+            self._long_prompt_backlog = False
             if getattr(self, "_decode_stall_chunk_size", None) is not None:
                 logger.info("[decode_stall] prefill chunk bound released")
                 self._decode_stall_chunk_size = None
             return selected
+        if self._long_prompts_backed_up():
+            target_ms *= _DECODE_STALL_BACKLOG_FACTOR
         samples = getattr(self, "_prefill_cost_samples", None)
         if samples:
             row_tokens = (target_ms / 1000.0) / max(samples)
@@ -7501,7 +7777,12 @@ class Scheduler:
         sliding_slot_bytes = 0
         sliding_window = 0
         try:
-            model_config = getattr(self.model, "config", None)
+            loop_config = getattr(self.model, "_loop_cache_config", None)
+            model_config = (
+                loop_config
+                if isinstance(loop_config, dict)
+                else getattr(self.model, "config", None)
+            )
             if getattr(self, "_mllm_context_accounting", False):
                 model_config = None
             if model_config is not None:
@@ -7907,6 +8188,60 @@ class Scheduler:
             total += self._estimate_request_kv_bytes(req)
         return int(total)
 
+    def _plan_prefix_takeover(
+        self, request: Request, active: int, cap: int, projected_kv: int
+    ) -> bool:
+        """Admit an over-projection request by moving its cached prefix to it.
+
+        The projection charges the whole prompt as new KV on top of ``active``,
+        which already holds the stored prefix. A normal hit clones that entry,
+        so the prefix would exist twice. When the request instead takes the
+        entry over, the matched tokens allocate nothing new and only the
+        uncached suffix and the output grow, which is what is checked against
+        the cap here. The fixed and sliding terms stay charged in full. The
+        entry is re-stored when the request stores its own state.
+
+        Only planned for a request that is alone and goes straight to the
+        normal prefix lookup. With other work queued or running, an entry
+        pinned on a waiting request could no longer yield to it, and a request
+        that skips the lookup (prompt logprobs, prompt compression) would
+        leave the entry resident next to a full prefill.
+
+        The match is advisory: if the entry is gone by fetch time the request
+        prefills in full under the prefill cohort gate.
+        """
+        cache = self.memory_aware_cache
+        tokens = request.prompt_token_ids
+        if cache is None or not tokens or active >= cap:
+            return False
+        if (
+            self.has_requests()
+            or request.sampling_params.prompt_logprobs is not None
+            or self.config.pflash_config.mode != "off"
+        ):
+            return False
+        try:
+            probe = cache.probe(list(tokens))
+        except Exception:
+            logger.debug("[D-METAL-CAP] prefix probe failed", exc_info=True)
+            return False
+        matched = getattr(probe, "matched_tokens", 0)
+        if getattr(probe, "takeable", False) is not True or not isinstance(
+            matched, int
+        ):
+            return False
+        covered = self._resolve_kv_bytes_per_token() * min(matched, len(tokens))
+        if covered <= 0 or active + max(0, projected_kv - covered) >= cap:
+            return False
+        request.take_prefix_entry = True
+        logger.info(
+            "[D-METAL-CAP-takeover] request=%s resumes from its cached prefix "
+            "(%d tokens) without a copy instead of evicting it",
+            str(getattr(request, "request_id", ""))[:12],
+            matched,
+        )
+        return True
+
     def _enforce_metal_cap_at_admission(self, request: Request) -> None:
         """D-METAL-CAP: reject the request if Metal active exceeds the cap.
 
@@ -7986,6 +8321,13 @@ class Scheduler:
                 self.observe_idle_resident_floor(active)
                 return
 
+        # Before evicting: the entry this request would resume from is often
+        # the LRU victim, and dropping it turns a seconds-long cache hit into
+        # a full re-prefill of the same tokens. Hand it to the request instead.
+        if self._plan_prefix_takeover(request, active, cap, projected_kv):
+            self.observe_idle_resident_floor(active)
+            return
+
         # The memory-aware prefix cache holds finished requests' KV in Metal
         # memory. It is reclaimable by definition, so it must yield to a live
         # request instead of turning a warm cache into a 503 — this is what
@@ -7993,10 +8335,12 @@ class Scheduler:
         # evicts the least recently used entries first (this runs before the
         # fetch, so the entry this request would hit is not refreshed yet).
         if self.memory_aware_cache is not None:
-            for dropped in range(1, 65):
-                if not self._evict_one_prefix_cache_entry():
-                    break
-                self.num_prefix_cache_pressure_evictions += 1
+            dropped = 0
+            for _ in range(64):
+                evicted = self._evict_one_prefix_cache_entry()
+                dropped += int(evicted)
+                self.num_prefix_cache_pressure_evictions += int(evicted)
+                # Queued spills can release memory even with no resident victim.
                 active = self._current_metal_active_bytes()
                 if active < cap and (active + reserved_kv + projected_kv) < cap:
                     logger.info(
@@ -8007,6 +8351,8 @@ class Scheduler:
                     )
                     self.observe_idle_resident_floor(active)
                     return
+                if not evicted:
+                    break
 
         # ── Hermes patch: force-evict paged KV before rejecting ──
         # D-METAL-CAP wedge root cause: the paged cache keeps KV
@@ -8374,11 +8720,15 @@ class Scheduler:
                     should_evict = True
                     at_metal_cap = active >= metal_cap
                     triggered_metal = True
+            ledger_trim = False
             if not should_evict and cache_self_threshold > 0:
                 current_cache = self._cache_self_pressure_current_bytes()
                 if current_cache >= cache_self_threshold:
                     should_evict = True
                     triggered_cache_self = True
+                    # Over the cache's own budget with Metal below its
+                    # threshold: the victim may go to the disk tier.
+                    ledger_trim = True
             if not should_evict:
                 break
             # The most-recently-used entry is what the next agent turn
@@ -8394,8 +8744,12 @@ class Scheduler:
             #   turn and made every other turn a full re-prefill.
             # At or over the cap itself every entry may go; the admission
             # gate also reclaims the cache before admitting new work.
-            if not self._evict_one_prefix_cache_entry(keep_mru=not at_metal_cap):
+            if not self._evict_one_prefix_cache_entry(
+                keep_mru=not at_metal_cap, spill=ledger_trim or not at_metal_cap
+            ):
                 break
+            if triggered_metal:
+                self._flush_prefix_cache_spills()
             # The entry has been removed from the cache trie — count
             # this as a successful eviction REGARDLESS of whether the
             # allocator-cache-flush step below succeeds. Codex round 4
@@ -8449,8 +8803,32 @@ class Scheduler:
             )
         return evicted
 
+    def _relieve_pressure_after_store(self) -> None:
+        """Check the memory in the step after a conversation was kept.
+
+        Keeping one can add a gigabyte at once, and the engine's own check
+        runs only every 16 steps.
+        """
+        if not getattr(self, "_stored_since_pressure_check", False):
+            return
+        self._stored_since_pressure_check = False
+        try:
+            self.evict_prefix_cache_under_pressure()
+        except Exception as exc:
+            logger.warning("Prefix-cache pressure check failed: %s", exc)
+
+    def _flush_prefix_cache_spills(self) -> None:
+        """Wait for evicted entries to reach the disk and give memory back.
+
+        Writing a conversation takes a fraction of a second; reading it again
+        takes many. Past the time limit the queued ones are dropped.
+        """
+        tier = getattr(self.memory_aware_cache, "_disk_tier", None)
+        if tier is not None and not tier.flush(_SPILL_FLUSH_SECONDS):
+            tier.drop_queued()
+
     def _evict_one_prefix_cache_entry(
-        self, keep_mru: bool = False, *, keep_recent: int = 0
+        self, keep_mru: bool = False, *, keep_recent: int = 0, spill: bool = False
     ) -> bool:
         """Evict a single LRU prefix-cache entry across all cache variants.
 
@@ -8484,10 +8862,18 @@ class Scheduler:
         """
         if self.memory_aware_cache is not None:
             with self.memory_aware_cache._lock:  # noqa: SLF001 — coordinated eviction
+                tier = getattr(self.memory_aware_cache, "_disk_tier", None)
+                if tier is not None and not spill:
+                    # Giving memory back: queued spills release their arrays
+                    # even when no resident entry may be evicted.
+                    tier.drop_queued()
                 remaining = len(self.memory_aware_cache._entries)  # noqa: SLF001
                 if remaining <= max(keep_recent, int(keep_mru)):
                     return False
-                self.memory_aware_cache._evict_lru()  # noqa: SLF001
+                if spill and tier is not None:
+                    self.memory_aware_cache._evict_lru(spill=True)  # noqa: SLF001
+                else:
+                    self.memory_aware_cache._evict_lru()  # noqa: SLF001
             return True
         if self.prefix_cache is not None:
             if len(self.prefix_cache._lru) <= keep_recent:
@@ -8815,7 +9201,11 @@ class Scheduler:
                     and self.memory_aware_cache is not None
                 ):
                     _fetch_t0 = time.monotonic()
-                    _cache, _remaining = self.memory_aware_cache.fetch(original_tokens)
+                    # What the probe saw is in memory; loading a longer entry
+                    # from disk here would skip the memory check.
+                    _cache, _remaining = self.memory_aware_cache.fetch(
+                        original_tokens, restore=False
+                    )
                     _fetch_dt = time.monotonic() - _fetch_t0
                     _match_type = self.memory_aware_cache._last_match_type
                     _pflash_prefetched = (
@@ -8982,9 +9372,38 @@ class Scheduler:
         prompt: list[int] = request.prompt_token_ids or []
         if prefetched is None:
             _fetch_t0 = _time.monotonic()
-            cache, remaining = store.fetch(prompt)
+            taken = None
+            if getattr(request, "take_prefix_entry", False) is True:
+                # One hand-over per request: a later lookup for the same
+                # request must not move a second entry out of the cache.
+                request.take_prefix_entry = False
+                taken = store.take(prompt)
+            if taken is not None:
+                cache, remaining, match_type = taken
+                request.taken_prefix_tokens = len(prompt) - len(remaining)
+            elif self._keeps_taken_prefix(request, store, prompt):
+                # The entry this request took over is no longer in the cache
+                # to be found again; it already holds that state.
+                self._reclaim_prefix_cache_for_prefill(request)
+                return
+            else:
+                request.taken_prefix_tokens = 0
+                if restoring := store.restore_bytes(prompt):
+                    # The arrays read from disk come on top of what is held.
+                    self._reclaim_prefix_cache_for_prefill(
+                        request, cohort_need=restoring
+                    )
+                if self._restore_fits(restoring):
+                    request._restore_needs_bytes = 0
+                    cache, remaining = store.fetch(prompt)
+                else:
+                    # Looked up again once there is room, see
+                    # ``_pop_waiting_for_admission``. With nothing running no
+                    # memory will be freed: the prompt is read instead.
+                    request._restore_needs_bytes = restoring if self.running else 0
+                    cache, remaining = store.fetch(prompt, restore=False)
+                match_type = store._last_match_type
             _fetch_dt = _time.monotonic() - _fetch_t0
-            match_type = store._last_match_type
         else:
             cache, remaining, _fetch_dt, match_type = prefetched
         request.cache_hit_type = match_type
@@ -9009,6 +9428,20 @@ class Scheduler:
                 f"time={_fetch_dt:.3f}s entries={len(store._entries)}"
             )
         self._reclaim_prefix_cache_for_prefill(request)
+
+    def _restore_fits(self, size: int) -> bool:
+        """Whether ``size`` bytes can be loaded from disk now."""
+        cap = self._resolve_metal_cap_bytes() if size else 0
+        return cap <= 0 or self._current_metal_active_bytes() + size <= cap
+
+    @staticmethod
+    def _keeps_taken_prefix(request: Request, store: Any, prompt: list[int]) -> bool:
+        """True when a repeated lookup has nothing longer than the prefix the
+        request already took over. Decided from a probe, so no copy is made."""
+        owned = getattr(request, "taken_prefix_tokens", 0)
+        if not isinstance(owned, int) or owned <= 0 or request.prompt_cache is None:
+            return False
+        return bool(store.probe(prompt).matched_tokens <= owned)
 
     def _commit_request(self, request: Request) -> None:
         """Atomically publish a request to lifecycle truth and the run queue."""
@@ -10058,9 +10491,101 @@ class Scheduler:
                 if leader.remaining_tokens is None
                 else len(leader.remaining_tokens)
             )
-            if gain >= min_tokens and gain > leader_work - own_work:
+            if gain < min_tokens:
+                continue
+            # Best case: the earlier request stores its state where the shared
+            # part ends, and this one resumes as soon as that point is read.
+            if (
+                leader.serve_priority != "background"
+                or request.serve_priority == "background"
+            ) and self._share_prompt_state_at(leader, gain + cached):
+                return leader
+            if gain > leader_work - own_work:
                 return leader
         return None
+
+    def _share_prompt_state_at(self, leader: Request, shared: int) -> bool:
+        """Have ``leader`` store its prompt state ``shared`` tokens in."""
+        bg = getattr(self, "batch_generator", None)
+        if bg is None or not hasattr(bg, "_currently_processing"):
+            return False
+        cached = int(leader.cached_tokens or 0)
+        local = min(shared, len(leader.prompt_token_ids or []) - 1) - cached
+        local -= local % self._prefill_tile_rows()
+        armed = int(leader.shared_prefix_snapshot_at or 0)
+        if armed and armed <= cached + local:
+            return armed >= self.config.shared_prefix_wait_tokens
+        if local <= 0 or not split_unread_segment(
+            bg, cast(int, leader.batch_uid), local
+        ):
+            return False
+        leader.shared_prefix_snapshot_at = cached + local
+        return True
+
+    def _parked_prefill_rows(self) -> list[tuple[Request, int]]:
+        """Prompts set aside partly read, with the tokens already read."""
+        parked = dict(parked_rows(getattr(self, "batch_generator", None)))
+        if not parked:
+            return []
+        return [
+            (req, parked[req.batch_uid])
+            for req in self.running.values()
+            if req.batch_uid in parked
+        ]
+
+    def _read_order(self, request: Request, processed: int = 0) -> tuple[bool, int]:
+        """Sort key for whose prompt is read next: lower goes first.
+
+        Interactive before background, then the least left to read, which
+        gives every session its first token as early as the total allows.
+        Prompts under one chunk tie, so a burst of them stays in arrival order,
+        and a prompt that has been passed often enough is not passed again.
+        """
+        background = self._waiting_priority(request, time.monotonic())
+        total = max(1, _prompt_len(request) - request.cached_tokens)
+        left = total - processed
+        if (
+            left < self.config.prefill_step_size
+            or request._read_passed_tokens >= _PREFILL_PASS_LIMIT * total
+        ):
+            return background, 0
+        return background, left
+
+    def _may_read_before(
+        self, request: Request, rows: list[tuple[Request, int]]
+    ) -> bool:
+        """Whether ``request`` goes ahead of the partly read ``rows``."""
+        own = max(1, _prompt_len(request) - request.cached_tokens)
+        background = request.serve_priority == "background"
+        for row, processed in rows:
+            total = max(1, _prompt_len(row) - row.cached_tokens)
+            if row._read_passed_tokens + own > _PREFILL_PASS_LIMIT * total:
+                return False
+            row_background = row.serve_priority == "background"
+            if background != row_background:
+                if background:
+                    return False
+            elif own >= total - processed:
+                return False
+        return True
+
+    def _record_prompt_progress(self, prompt_responses: Any) -> None:
+        """Keep each prompt's read position where the status route can see it."""
+        for resp in prompt_responses:
+            request = self.running.get(self.uid_to_request_id.get(resp.uid, ""))
+            progress = getattr(resp, "progress", None)
+            if request is not None and isinstance(progress, tuple) and progress:
+                request._prompt_tokens_read = int(progress[0])
+
+    def _resume_parked_prefill(self) -> None:
+        """Continue the first parked prompt once nothing else is being read."""
+        bg: Any = self.batch_generator
+        rows = self._parked_prefill_rows()
+        if rows and not self._prefill_memory_rows():
+            first = min(rows, key=lambda row: self._read_order(*row))
+            resume_prefill(bg, cast(int, first[0].batch_uid))
+            for row, _ in self._prefill_memory_rows():
+                row._read_paused = False
 
     def _pop_waiting_for_admission(self) -> Request | None:
         """Next waiting request in arrival order that is not held behind a
@@ -10072,24 +10597,42 @@ class Scheduler:
         """
         selected = None
         now = time.monotonic()
-        for request in self.waiting:
-            if selected is not None and self._waiting_priority(request, now):
+        waiting = list(self.waiting)
+        for request in waiting:
+            if request.prefix_wait_leader is None:
+                if request._restore_needs_bytes and (
+                    not self.running or self._restore_fits(request._restore_needs_bytes)
+                ):
+                    self._fetch_memory_aware_prefix(request)
                 continue
-            if request.prefix_wait_leader is not None:
-                leader = self.running.get(request.prefix_wait_leader)
-                if leader is not None and leader.num_output_tokens == 0:
-                    continue
+            leader = self.running.get(request.prefix_wait_leader)
+            if (
+                leader is None
+                or leader.num_output_tokens > 0
+                or (
+                    request.prefix_wait_snapshot
+                    and leader.shared_prefix_snapshot_at == 0
+                )
+            ):
                 request.prefix_wait_leader = None
                 request.prefix_wait_done = True
                 self._fetch_memory_aware_prefix(request)
-            else:
-                leader = self._prefill_leader_for(request)
-                if leader is not None:
-                    request.prefix_wait_leader = leader.request_id
-                    self._shared_prefix_waits = (
-                        getattr(self, "_shared_prefix_waits", 0) + 1
-                    )
-                    continue
+        if can_park_prefills(getattr(self, "batch_generator", None)):
+            # Beyond the scan the queue keeps arrival order.
+            waiting[:_LONG_PROMPT_QUEUE_SCAN] = sorted(
+                waiting[:_LONG_PROMPT_QUEUE_SCAN], key=self._read_order
+            )
+        for request in waiting:
+            if selected is not None and self._waiting_priority(request, now):
+                continue
+            if request.prefix_wait_leader is not None:
+                continue
+            leader = self._prefill_leader_for(request)
+            if leader is not None:
+                request.prefix_wait_leader = leader.request_id
+                request.prefix_wait_snapshot = leader.shared_prefix_snapshot_at > 0
+                self._shared_prefix_waits = getattr(self, "_shared_prefix_waits", 0) + 1
+                continue
             selected = request
             if not self._waiting_priority(request, now):
                 break
@@ -10429,8 +10972,58 @@ class Scheduler:
         self._prefill_attention_beta = beta
         return beta
 
+    def _record_prefill_shape(self, chunk: int, context: int, peak: int) -> None:
+        """Keep one measured solo prompt step as evidence for later admissions.
+
+        Stored peaks never fall as the shape grows, so a lucky low reading of
+        a long prompt cannot undercut what a shorter one already needed.
+        """
+        kept: list[tuple[int, int, int]] = []
+        for c, n, p in getattr(self, "_prefill_shape_samples", ()):
+            if c <= chunk and n <= context:
+                peak = max(peak, p)
+        for c, n, p in getattr(self, "_prefill_shape_samples", ()):
+            if c >= chunk and n >= context:
+                p = max(p, peak)
+            if (c, n) != (chunk, context):
+                kept.append((c, n, p))
+        kept.append((chunk, context, peak))
+        kept.sort(key=lambda sample: sample[1])
+        self._prefill_shape_samples = kept[-_PREFILL_SHAPE_SAMPLES_MAX:]
+
+    def _measured_solo_workspace(
+        self,
+        chunk: int,
+        context: int,
+        beta: int,
+        own: Iterable[tuple[int, int, int]] = (),
+    ) -> int | None:
+        """Price a solo prefill from measured peaks, or ``None`` if unmeasured.
+
+        A smaller chunk's peak is scaled by the chunk ratio, which can only
+        overstate it because the fixed part is scaled too. Context beyond the
+        sample is charged at the attention upper bound, and nothing is priced
+        below a smaller shape that was measured.
+        """
+        samples = [*getattr(self, "_prefill_shape_samples", ()), *own]
+        if not samples:
+            return None
+        covering = min(
+            peak * max(1.0, chunk / c) + beta * chunk * max(0, context - n)
+            for c, n, peak in samples
+        )
+        floor = max(
+            (p for c, n, p in samples if c <= chunk and n <= context), default=0
+        )
+        return int(max(covering, floor) * _PREFILL_WORKSPACE_MEASURED_HEADROOM)
+
     def _prefill_workspace_bytes(
-        self, request: Request, *, padded_units: int = 0, padded_chunk: int = 0
+        self,
+        request: Request,
+        *,
+        padded_units: int = 0,
+        padded_chunk: int = 0,
+        solo: bool = False,
     ) -> int:
         # The geometry-based cold prior is a floor, not a universal workspace
         # coefficient. Until measured, admit only one prefill row.
@@ -10456,16 +11049,17 @@ class Scheduler:
                 rate += beta * max(
                     0, context - getattr(self, "_prefill_workspace_max_context", 0)
                 )
-            return int(
-                max(
-                    prior * units,
-                    int(
-                        max(chunk, padded_chunk)
-                        * rate
-                        * _PREFILL_WORKSPACE_MEASURED_HEADROOM
-                    ),
-                )
+            measured = int(
+                max(chunk, padded_chunk) * rate * _PREFILL_WORKSPACE_MEASURED_HEADROOM
             )
+            if solo:
+                # ``rate`` divides a peak by its chunk, so the fixed part of a
+                # small chunk is multiplied up for a large one. Steps that ran
+                # alone are kept with their own chunk and context instead.
+                known = self._measured_solo_workspace(chunk, _prompt_len(request), beta)
+                if known is not None:
+                    measured = min(measured, known)
+            return int(max(prior * units, measured))
         return int(
             max(
                 coefficient * units,
@@ -10495,12 +11089,96 @@ class Scheduler:
         )
 
     def _prefill_cohort_fits(self, request: Request) -> bool:
+        """Whether ``request`` may start reading now, within the memory cap."""
+        bg = self.batch_generator
+        if not can_park_prefills(getattr(self, "batch_generator", None)):
+            return self._prefill_cohort_memory_fits(request)
+        rows = self._prefill_memory_rows()
+        parked = self._parked_prefill_rows()
+        own = max(1, _prompt_len(request) - request.cached_tokens)
+        step = self.config.prefill_step_size
+        if any(processed > 0 for _, processed in rows) or (parked and not rows):
+            ahead = rows + parked
+            # Prompts read together are each under a chunk and done in a step
+            # or two: not worth passing, and only a lone one is priced again
+            # when it continues.
+            if len(rows) > 1 or not self._may_read_before(request, ahead):
+                request._wait_reason = "reading"
+                return False
+            if not self._prefill_cohort_memory_fits(request, set_aside=ahead):
+                return False
+            if rows:
+                park_prefill(bg)
+                for row, _ in rows:
+                    row._read_paused = True
+        elif (
+            rows
+            and max(own, *(_prompt_len(r) - r.cached_tokens for r, _ in rows)) >= step
+        ):
+            # Two long prompts read together both finish last; one after the
+            # other, the first is done in half the time.
+            request._wait_reason = "reading"
+            return False
+        elif parked and not self._may_read_before(request, parked):
+            # Short prompts that keep arriving must not hold a paused one back.
+            request._wait_reason = "reading"
+            return False
+        elif not self._prefill_cohort_memory_fits(request, set_aside=parked):
+            return False
+        for row, _ in parked + rows:
+            row._read_passed_tokens += own
+        for other in islice(self.waiting, _LONG_PROMPT_QUEUE_SCAN):
+            if other._arrival_monotonic < request._arrival_monotonic:
+                other._read_passed_tokens += own
+        return True
+
+    def _prefill_cohort_memory_fits(
+        self, request: Request, set_aside: Iterable[tuple[Request, int]] = ()
+    ) -> bool:
+        """Price ``request`` with the prompts it is read beside.
+
+        ``set_aside`` prompts stay resident but do not run, so they are charged
+        for the state they have yet to build and not for workspace.
+        """
         cap = self._resolve_metal_cap_bytes()
         if cap <= 0:
             return True
-        rows = self._prefill_memory_rows()
+        aside = {r.request_id: processed for r, processed in set_aside}
+        rows = [
+            row for row in self._prefill_memory_rows() if row[0].request_id not in aside
+        ]
         selected = rows + [(request, 0)]
         need = sum(self._prefill_unmaterialized_bytes(r, n) for r, n in selected)
+        prefilling = {r.request_id for r, _ in rows}
+        need += sum(
+            self._prefill_unmaterialized_bytes(r, aside.get(r.request_id, 0))
+            for r in self.running.values()
+            if r.request_id not in prefilling
+        )
+        if len(selected) == 1 and can_park_prefills(
+            getattr(self, "batch_generator", None)
+        ):
+            # Only the next chunk is priced: its size is chosen again before
+            # every step, from what the steps so far have measured.
+            # Context makes a chunk dearer, so the last chunk must fit too, at
+            # the smallest size. A long read can itself be paused and leave
+            # another one running beside its state, so those are covered as
+            # well; a short one goes on to decode, and reads wait for that.
+            reads = [request]
+            if (
+                _prompt_len(request) - request.cached_tokens
+                >= self.config.prefill_step_size
+            ):
+                reads += [r for r, _ in set_aside]
+            last = need + max(self._last_chunk_workspace(r) for r in reads)
+            _, need = self._solo_prefill_step(request, 0, need)
+            if self.running and need < last:
+                need = last
+                if self._current_metal_active_bytes() + need > cap:
+                    self._reclaim_prefix_cache_for_prefill(request, cohort_need=need)
+            if self._current_metal_active_bytes() + need <= cap or not self.running:
+                return True
+            return self._defer_for_memory(request, rows, need, cap, "memory")
         padded_chunk = max(
             min(
                 self.config.prefill_step_size,
@@ -10511,15 +11189,12 @@ class Scheduler:
         padded_units = padded_chunk * max(_prompt_len(r) for r, _ in selected)
         need += sum(
             self._prefill_workspace_bytes(
-                r, padded_units=padded_units, padded_chunk=padded_chunk
+                r,
+                padded_units=padded_units,
+                padded_chunk=padded_chunk,
+                solo=len(selected) == 1,
             )
             for r, _ in selected
-        )
-        prefilling = {r.request_id for r, _ in rows}
-        need += sum(
-            self._prefill_unmaterialized_bytes(r, 0)
-            for r in self.running.values()
-            if r.request_id not in prefilling
         )
         # A measured cold forward does not bound merging new caches into a
         # partially processed prompt batch. Seal a cohort once it has stepped;
@@ -10553,6 +11228,119 @@ class Scheduler:
         # exactly as before this cohort budget existed.
         if fits or not self.running:
             return True
+        return self._defer_for_memory(
+            request, rows, need, cap, "reading" if sealed else "memory"
+        )
+
+    def _next_chunk_workspace(self, request: Request, processed: int, step: int) -> int:
+        """Transient bytes of reading ``request``'s next ``step`` tokens alone."""
+        done = request.cached_tokens + processed
+        chunk = max(1, min(step, _prompt_len(request) - done))
+        context = done + chunk
+        beta = self._resolve_prefill_attention_beta()
+        prior = self._prefill_workspace_prior() * chunk * context
+        rate = getattr(self, "_prefill_workspace_per_chunk", 0.0)
+        if beta is None:
+            high_water = getattr(self, "_prefill_workspace_high_water", 0.0)
+            return int(max(prior, high_water * chunk * context, rate * chunk))
+        if not rate:
+            return int(prior)
+        rate += beta * max(
+            0, context - getattr(self, "_prefill_workspace_max_context", 0)
+        )
+        measured = chunk * rate * _PREFILL_WORKSPACE_MEASURED_HEADROOM
+        known = self._measured_solo_workspace(
+            chunk, context, beta, request._prefill_memory_shapes
+        )
+        return int(max(prior, measured if known is None else min(measured, known)))
+
+    def _last_chunk_workspace(self, request: Request) -> int:
+        """Transient bytes of ``request``'s last chunk, read as small as allowed."""
+        step = self.config.prefill_step_size
+        if getattr(self.config, "adaptive_prefill", True):
+            step = min(step, max(1, self.config.adaptive_prefill_min_chunk_size))
+        unread = _prompt_len(request) - request.cached_tokens
+        return self._next_chunk_workspace(request, max(0, unread - step), step)
+
+    def _solo_prefill_step(
+        self, request: Request, processed: int, kv_need: int
+    ) -> tuple[int, int]:
+        """Chunk to read ``request`` with next, and the bytes to have free.
+
+        ``kv_need`` is the state that running prompts have yet to build. A
+        smaller chunk costs a few percent of reading speed, while dropping a
+        kept conversation costs reading all of it again, so the chunk shrinks
+        first and kept conversations go only when that is not enough.
+        """
+        cap = self._resolve_metal_cap_bytes()
+
+        def need(step: int) -> int:
+            return kv_need + self._next_chunk_workspace(request, processed, step)
+
+        def fits(step: int) -> bool:
+            return self._current_metal_active_bytes() + need(step) <= cap
+
+        step = self.config.prefill_step_size
+        adaptive = getattr(self.config, "adaptive_prefill", True)
+        smallest = min(step, _PREFILL_KEEP_CACHE_CHUNK) if adaptive else step
+        while step > smallest and not fits(step):
+            step = max(smallest, step // 2)
+        if not fits(step):
+            self._reclaim_prefix_cache_for_prefill(request, cohort_need=need(step))
+            if adaptive and not fits(step):
+                step = min(step, max(1, self.config.adaptive_prefill_min_chunk_size))
+        return step, need(step)
+
+    def _dispatch_prefill_step(self) -> int:
+        """Chunk for the prompt being read alone, sized to the memory left now.
+
+        Admission priced its first chunk; the context has grown since, and by
+        the time a paused prompt continues, the ones that went ahead have built
+        their state. 0 when not applicable.
+
+        When not even the smallest chunk fits, the prompt waits for the rows
+        that are decoding to finish and give their memory back.
+        """
+        self._prefill_held_for_memory = False
+        if self._resolve_metal_cap_bytes() <= 0 or not can_park_prefills(
+            getattr(self, "batch_generator", None)
+        ):
+            return 0
+        rows = self._prefill_memory_rows()
+        if len(rows) != 1:
+            return 0
+        request, done = rows[0]
+        decoding = len(getattr(self.batch_generator, "_generation_batch", ()) or ())
+        if decoding and getattr(self, "_decode_rounds_before_prefill", 0) > 0:
+            # No chunk runs in this step, so nothing has to make room for one.
+            return 0
+        processed = {r.request_id: n for r, n in self._parked_prefill_rows()}
+        processed[request.request_id] = done
+        kv_need = sum(
+            self._prefill_unmaterialized_bytes(r, processed.get(r.request_id, 0))
+            for r in self.running.values()
+        )
+        step, _ = self._solo_prefill_step(request, done, kv_need)
+        if decoding:
+            left = max(1, _prompt_len(request) - request.cached_tokens - done)
+            now = self._resolve_kv_bytes_per_token() * min(step, left)
+            now += self._next_chunk_workspace(request, done, step)
+            cap = self._resolve_metal_cap_bytes()
+            self._prefill_held_for_memory = (
+                self._current_metal_active_bytes() + now > cap
+            )
+        return step
+
+    def _defer_for_memory(
+        self,
+        request: Request,
+        rows: list[tuple[Request, int]],
+        need: int,
+        cap: int,
+        reason: str,
+    ) -> bool:
+        """Leave ``request`` queued, say why, and return False."""
+        request._wait_reason = reason
         self._prefill_cohort_deferrals = (
             getattr(self, "_prefill_cohort_deferrals", 0) + 1
         )
@@ -10649,6 +11437,15 @@ class Scheduler:
         for request, chunk, _ in rows:
             if chunk >= minimum:
                 request._prefill_memory_sampled = True
+        if len(rows) == 1:
+            request, chunk, context = rows[0]
+            kept = []
+            for c, n, p in request._prefill_memory_shapes:
+                if c <= chunk and n <= context:
+                    delta = max(delta, p)
+                else:
+                    kept.append((c, n, p))
+            request._prefill_memory_shapes = [*kept, (chunk, context, delta)]
 
     def _schedule_waiting(self) -> list[Request]:
         """
@@ -11160,6 +11957,7 @@ class Scheduler:
                 request.batch_uid = uid
                 request.status = RequestStatus.RUNNING
                 request._prefill_memory_sampled = False
+                request._prefill_memory_shapes = []
                 request._prefill_started_at = time.time()
                 # #558 PR-3 / #558 budget: record this request's FULL processor
                 # list (grammar + penalties + budget) by uid as the authoritative
@@ -11269,6 +12067,8 @@ class Scheduler:
             if getattr(request, "_prefill_memory_sampled", False):
                 if response.finish_reason != "abort":
                     self._prefill_workspace_calibrated = True
+                    for shape in request._prefill_memory_shapes:
+                        self._record_prefill_shape(*shape)
                 request._prefill_memory_sampled = False
 
             # Append token to request
@@ -11912,6 +12712,8 @@ class Scheduler:
 
     def _cleanup_finished(self, finished_ids: set[str]) -> None:
         """Clean up finished requests and store caches for reuse."""
+        if finished_ids:
+            self._stored_since_pressure_check = True
         for request_id in finished_ids:
             request = self.running.get(request_id)
 
@@ -12205,6 +13007,7 @@ class Scheduler:
     def fail_step(self, exc: Exception) -> SchedulerOutput:
         """Retire failed work on the step thread, preserving unscheduled work."""
         request_id = getattr(self, "_step_request_id", None)
+        self._arm_prefill_gpu_hold(exc)
         # Recovery may retire request objects; preserve logical usage for the
         # route's memory-window classification before any cleanup runs.
         token_counts = {
@@ -12292,8 +13095,10 @@ class Scheduler:
 
         for attempt in range(max_retries + 1):
             try:
+                self._relieve_pressure_after_store()
                 # Schedule waiting requests
                 scheduled = self._schedule_waiting()
+                self._resume_parked_prefill()
                 self._step_request_id = None
                 self._admitting_request_id = None
                 output.scheduled_request_ids = [r.request_id for r in scheduled]
@@ -12332,7 +13137,7 @@ class Scheduler:
                         if st[3]:
                             st[1].append(_t0 - st[3])
                             st[3] = 0.0
-                        raw_next = self.batch_generator.next()
+                        raw_next = self._next_with_decode_interval()
                         st[0].append(time.perf_counter() - _t0)
                         st[2] += 1
                         if st[2] % 256 == 0:
@@ -12354,7 +13159,7 @@ class Scheduler:
                             )
                             st[0], st[1] = [], []
                     else:
-                        raw_next = self.batch_generator.next()
+                        raw_next = self._next_with_decode_interval()
                     self._finish_prefill_memory_sample(_prefill_memory_before, raw_next)
                     self._record_prefill_cost(_prefill_cost_before)
                     # Bound functional recurrent-state graphs without forcing
@@ -12383,9 +13188,13 @@ class Scheduler:
                     if (
                         self._recurrent_chain_depth
                         >= self._recurrent_materialize_interval(_active_seqs)
+                        or self._recurrent_chain_over_byte_budget()
                     ):
                         self._materialize_active_recurrent_cache()
                         self._recurrent_chain_depth = 0
+                        self._recurrent_chain_base_bytes = (
+                            self._current_metal_active_bytes()
+                        )
                     output.has_work = True
 
                     # mlx-lm 0.31+ returns (prompt_responses, generation_responses) tuple
@@ -12398,6 +13207,7 @@ class Scheduler:
                         ):
                             self._shortest_tail_runtime_supported = True
                             self._record_prompt_promotions(prompt_responses)
+                        self._record_prompt_progress(prompt_responses)
                         self._record_hybrid_checkpoints(prompt_responses)
                         self._snapshot_promoted_prompts(prompt_responses)
                         # issue #427: per-message boundary snapshot for
@@ -12560,6 +13370,27 @@ class Scheduler:
             return _RECURRENT_MATERIALIZE_MAX_INTERVAL
         return interval
 
+    def _recurrent_chain_over_byte_budget(self) -> bool:
+        """True when the chain since the last barrier holds too many bytes.
+
+        Checked only from the every-8 floor on, so the widened low-batch
+        interval keeps its fewer host syncs wherever a chain stays flat in
+        bytes, and a layout whose chain does hold memory is bounded to a few
+        steps of growth instead of ``MAX_INTERVAL`` steps.
+        """
+        base = self._recurrent_chain_base_bytes
+        if base is None:
+            return False
+        now = self._current_metal_active_bytes()
+        if now < base:
+            # Memory was released elsewhere (a finished request, an evicted
+            # cache entry): measure the chain from the lower level, or that
+            # drop would hide the same amount of chain growth.
+            self._recurrent_chain_base_bytes = base = now
+        if self._recurrent_chain_depth < _RECURRENT_CACHE_MATERIALIZE_INTERVAL:
+            return False
+        return now - base >= _RECURRENT_MATERIALIZE_BYTE_BUDGET
+
     def _materialize_active_recurrent_cache(self) -> int:
         """Detach lazy recurrent-cache updates from prior decode steps.
 
@@ -12604,6 +13435,7 @@ class Scheduler:
             return 0
 
         states = []
+        padding = []
         for layer in cache:
             is_trimmable = getattr(layer, "is_trimmable", None)
             if callable(is_trimmable):
@@ -12624,6 +13456,24 @@ class Scheduler:
                 state = getattr(layer, "state", None)
                 if state is not None:
                     states.append(state)
+                # mlx-lm ``ArraysCache.advance()`` decrements ``left_padding``
+                # / ``lengths`` lazily on every forward, but ``state`` excludes
+                # them and only the first GDN layer's copy feeds the mask. The
+                # other layers' copies grow a one-scalar-per-step chain that
+                # exhausted Metal's 499000-buffer limit on long Qwen4 decodes
+                # (ml-explore/mlx-lm#1845).
+                # CacheList children (e.g. Falcon-H1's Mamba ArraysCache) are
+                # walked too: CacheList.state omits their metadata as well.
+                pending = [layer]
+                while pending:
+                    node = pending.pop()
+                    for name in ("left_padding", "lengths"):
+                        value = getattr(node, name, None)
+                        if isinstance(value, mx.array):
+                            padding.append(value)
+                    children = getattr(node, "caches", None)
+                    if isinstance(children, (list, tuple)):
+                        pending.extend(children)
         if not states:
             # No recurrent state to materialize (all-trimmable/dense lane): the
             # output-chain failure counter is scoped to an ACTIVE recurrent
@@ -12666,7 +13516,8 @@ class Scheduler:
         # already drained from the first. Dense lanes never reach here, so no
         # per-token eval is added to a dense batch.
         outputs, collection_error = self._collect_recurrent_outputs(generation_batch)
-        mx.eval(states)  # mA: unguarded, immediately-propagating cache barrier
+        # mA: unguarded, immediately-propagating cache barrier
+        mx.eval(states + padding if padding else states)
         self._retry_materialize_output_chain(outputs, collection_error=collection_error)
         return len(states)
 
@@ -12910,6 +13761,8 @@ class Scheduler:
         now = _time.time()
         result = []
 
+        reading = any(r.num_output_tokens == 0 for r in list(self.running.values()))
+
         # Waiting requests
         for req in self.waiting:
             result.append(
@@ -12917,6 +13770,15 @@ class Scheduler:
                     "request_id": req.request_id,
                     "status": "waiting",
                     "phase": "queued",
+                    # Why it has not started: "reading" (another prompt goes
+                    # first), "shared_prompt" (the same opening is being read
+                    # and will be reused), "memory", or null.
+                    "wait_reason": (
+                        "shared_prompt"
+                        if req.prefix_wait_leader
+                        else req._wait_reason or ("reading" if reading else None)
+                    ),
+                    "prompt_progress": 0.0,
                     "elapsed_s": round(now - req.arrival_time, 2),
                     "prompt_tokens": req.num_prompt_tokens,
                     "completion_tokens": 0,
@@ -12936,7 +13798,7 @@ class Scheduler:
 
             # Phase detection
             if n_out == 0:
-                phase = "prefill"
+                phase = "paused" if req._read_paused else "prefill"
             else:
                 phase = "generation"
 
@@ -12957,6 +13819,23 @@ class Scheduler:
                     "request_id": req.request_id,
                     "status": "running",
                     "phase": phase,
+                    "wait_reason": (
+                        "reading"
+                        if phase == "paused"
+                        else "memory"
+                        if phase == "prefill"
+                        and getattr(self, "_prefill_held_for_memory", False)
+                        else None
+                    ),
+                    "prompt_progress": (
+                        1.0
+                        if n_out
+                        else round(
+                            req._prompt_tokens_read
+                            / max(1, _prompt_len(req) - req.cached_tokens),
+                            3,
+                        )
+                    ),
                     "elapsed_s": round(elapsed, 2),
                     "prompt_tokens": req.num_prompt_tokens,
                     "completion_tokens": n_out,
@@ -13147,6 +14026,8 @@ class Scheduler:
         ):
             raise ValueError("keep_recent must be a nonnegative integer")
         before_entries, before_bytes = self._prefix_cache_usage()
+        if self.memory_aware_cache is not None and before_entries <= keep_recent:
+            self._evict_one_prefix_cache_entry(keep_recent=keep_recent)
         for _ in range(max(0, before_entries - keep_recent)):
             if not self._evict_one_prefix_cache_entry(keep_recent=keep_recent):
                 break
@@ -13178,7 +14059,7 @@ class Scheduler:
         return cleared
 
     def reset(self) -> None:
-        """Reset the scheduler state.
+        """Reset the scheduler and its resident cache state for reuse.
 
         M-01 codex r8 BLOCKING #1: the cancellation dedupe ledgers
         (``_cancelled_request_ids`` / ``_disconnect_abort_ids``)
@@ -13241,18 +14122,15 @@ class Scheduler:
         if self.block_aware_cache is not None:
             self.block_aware_cache.clear()
         if self.memory_aware_cache is not None:
-            self.memory_aware_cache.clear()
+            self.memory_aware_cache.clear(clear_disk=False)
         if self.prefix_cache is not None:
             self.prefix_cache.clear()
 
     def deep_reset(self) -> None:
-        """
-        Deep reset that clears ALL cache state including model-level caches.
+        """Release scheduler and model cache resources during teardown."""
+        if self.memory_aware_cache is not None:
+            self.memory_aware_cache.close_disk_tier()
 
-        This is more aggressive than reset() and should be used when
-        switching engines or recovering from errors.
-        """
-        # Standard reset first
         self.reset()
 
         # Clear any model-level cache state
@@ -13273,7 +14151,7 @@ class Scheduler:
 
         gc.collect()
 
-        logger.info("Deep reset completed - all caches cleared")
+        logger.info("Deep reset completed")
 
     # -----------------------------------------------------------------
     # Cache persistence

@@ -371,10 +371,9 @@ def _run_dispatch_mtp_inject(
         )
         return _DISPATCH_ATTACHED
 
-    logger.warning(
+    logger.info(
         "[MTP-vendored] dispatch_mtp_inject returned False for "
-        "model_type=%r sidecar=%r; family injector rejected. "
-        "MTP speculative config will be a hard-fail at boot.",
+        "model_type=%r sidecar=%r; family injector rejected.",
         model_type,
         mtp_sidecar,
     )
@@ -468,6 +467,10 @@ def _log_mtp_dispatch_timeout(timeout_sec: float) -> None:
         "to 0 to opt out of the safety net.",
         timeout_sec,
     )
+
+
+class _MTPDraftNotAttachedError(RuntimeError):
+    """The dispatch finished without attaching a draft; nothing is in flight."""
 
 
 def _decide_mtp_dispatch_action(
@@ -571,7 +574,7 @@ def _apply_mtp_dispatch(
 
     preferred_mt = getattr(scheduler_config, "mtp_model_type", None)
     sidecar = getattr(scheduler_config, "mtp_sidecar", None)
-    if preferred_mt == "qwen4_exp" and sidecar is None:
+    if preferred_mt in {"qwen4_exp", "qwen4_moe"} and sidecar is None:
         # Flash-Next stores its native MTP tensors beside the target tensors.
         # Use the exact immutable snapshot selected by this load rather than
         # resolving the mutable alias a second time or requiring users to pass
@@ -633,7 +636,7 @@ def _apply_mtp_dispatch(
         cli_vetted_model_type=preferred_mt,
     )
     if action == "raise":
-        raise RuntimeError(err_msg)
+        raise _MTPDraftNotAttachedError(err_msg)
     if action == "continue":
         logger.info(
             "[MTP-vendored] dispatch soft-skipped (result=%r); "
@@ -1167,6 +1170,8 @@ class BatchedEngine(BaseEngine):
         gpu_memory_utilization: float | None = None,
         *,
         adapter_path: str | None = None,
+        loop: tuple[int, str | None] | None = None,
+        loop_adaptive: bool | None = None,
         force_text: bool = False,
         force_hybrid: bool = False,
         no_hybrid: bool = False,
@@ -1179,6 +1184,7 @@ class BatchedEngine(BaseEngine):
         chat_template_id: str | None = None,
         profile_name: str | None = None,
         serving_lane_reason: str | None = None,
+        prefix_cache_model_name: str | None = None,
     ):
         """
         Initialize the batched engine.
@@ -1226,7 +1232,33 @@ class BatchedEngine(BaseEngine):
             serving_lane_reason: Machine-readable reason from the shared
                 serving-lane decision. Kept on the live engine so model and
                 residency APIs report the decision that was actually loaded.
+            prefix_cache_model_name: Server snapshot directory's display name
+                when the checkpoint is loaded using a different path.
         """
+        self._loop = loop
+        self._loop_adaptive = loop_adaptive
+        if loop is not None:
+            from ..pflash import PFlashConfig
+            from ..scheduler import SchedulerConfig
+
+            sc = scheduler_config or SchedulerConfig()
+            if (
+                force_mllm
+                or force_spec_decode
+                or sc.spec_decode != "none"
+                or sc.enable_suffix_decoding
+            ):
+                raise ValueError(
+                    "--loop requires text-only serving without speculative decoding"
+                )
+            force_text = no_spec_decode = True
+            scheduler_config = replace(
+                sc,
+                enable_prefix_cache=False,
+                use_paged_cache=False,
+                pflash_config=PFlashConfig(),
+                kv_disk_checkpoint_interval=0,
+            )
         self._adapter = None
         self._adapter_cache_scope: ExitStack | None = None
         if adapter_path is not None:
@@ -1246,6 +1278,7 @@ class BatchedEngine(BaseEngine):
             )
             no_spec_decode = True
         self._model_name = model_name
+        self._prefix_cache_model_name = prefix_cache_model_name or model_name
         self._profile_name = profile_name or model_name
         if chat_template_id is None:
             from ..model_aliases import resolve_profile
@@ -1419,6 +1452,14 @@ class BatchedEngine(BaseEngine):
         if scheduler is not None:
             return getattr(getattr(scheduler, "config", None), "max_num_seqs", 1) > 1
         return None
+
+    @property
+    def startup_fallback(self) -> str | None:
+        """Closed token for an optional startup step that was skipped."""
+        core = getattr(getattr(self, "_engine", None), "engine", None)
+        return getattr(self, "_startup_fallback", None) or getattr(
+            core, "startup_fallback", None
+        )
 
     @property
     def serving_lane_reason(self) -> str | None:
@@ -1880,7 +1921,10 @@ class BatchedEngine(BaseEngine):
             return
 
         scope = getattr(self, "_adapter_cache_scope", None)
-        if getattr(self, "_adapter", None) is not None and scope is None:
+        if (
+            getattr(self, "_adapter", None) is not None
+            or getattr(self, "_loop", None) is not None
+        ) and scope is None:
             from .. import disk_caches, response_cache
 
             scope = ExitStack()
@@ -1920,6 +1964,7 @@ class BatchedEngine(BaseEngine):
             if self._loaded:
                 return
             await self._start_llm()
+        self._warn_if_disk_tier_inactive()
 
         with self._guided_requests_lock:
             self._guided_stopping = False
@@ -1932,6 +1977,41 @@ class BatchedEngine(BaseEngine):
         self._adapter_cache_scope = None
         if scope is not None:
             scope.close()
+
+    def _warn_if_disk_tier_inactive(self) -> None:
+        """Say so when ``--prefix-cache-disk-gb`` has no effect on this lane.
+
+        Runs after ``_start_mllm``, which can fall back to the text lane,
+        where the tier does work.
+        """
+        from .. import disk_caches
+
+        config = getattr(self, "_scheduler_config", None)
+        if (
+            config is None
+            # Not asked for (``None`` is the default), or turned off.
+            or not getattr(config, "prefix_cache_disk_gb", None)
+            or disk_caches.disabled()
+        ):
+            return
+        if self._is_mllm:
+            logger.warning(
+                "--prefix-cache-disk-gb has no effect: '%s' is running on the "
+                "multimodal lane, and the disk tier works on the text lane only. "
+                "To use it, restart with --no-mllm (images, video and audio "
+                "will be rejected).",
+                self._model_name,
+            )
+        elif (
+            not config.enable_prefix_cache
+            or config.use_paged_cache
+            or not config.use_memory_aware_cache
+        ):
+            logger.warning(
+                "--prefix-cache-disk-gb has no effect: the disk tier works with "
+                "the default memory-aware prefix cache only, and this server "
+                "was started with a different prefix-cache setting."
+            )
 
     def _validate_lane_capabilities(self) -> None:
         """Fail closed on capabilities the selected serving lane cannot honor.
@@ -2531,6 +2611,14 @@ class BatchedEngine(BaseEngine):
                     install_qwen35_fused_gdn_decode, self._model
                 ).result()
 
+            # Qwen4 PLE: one table per hash head so decode lookups stay on
+            # the device (no per-token host sync). Bit-identical rows.
+            from ..models.qwen4_exp import install_qwen4_ple_column_tables
+
+            self._model_load_executor.submit(  # type: ignore[attr-defined]
+                install_qwen4_ple_column_tables, self._model
+            ).result()
+
             from ..dense_decode_fusion import install_dense_decode_fusion
 
             self._model_load_executor.submit(  # type: ignore[attr-defined]
@@ -2539,23 +2627,46 @@ class BatchedEngine(BaseEngine):
                 spec_decode=getattr(self._scheduler_config, "spec_decode", "none"),
             ).result()
 
+        if loop := getattr(self, "_loop", None):
+            from ..models.qwen4_loop import load_loop_adapter
+
+            loop_adaptive = getattr(self, "_loop_adaptive", None)
+            with startup_failure_boundary("weights_load"):
+                if loop_adaptive is None:
+                    self._model_load_executor.submit(  # type: ignore[attr-defined]
+                        load_loop_adapter, self._model, *loop
+                    ).result()
+                else:
+                    self._model_load_executor.submit(  # type: ignore[attr-defined]
+                        functools.partial(
+                            load_loop_adapter, syndrome_early_exit=loop_adaptive
+                        ),
+                        self._model,
+                        *loop,
+                    ).result()
+
         # Capture persistence identity from the exact immutable snapshot
         # selected by the loader before this engine is published through
         # ServerConfig and concurrent cache load/save tasks can observe it.
         # This is deliberately outside the eager branch so disk-stream engines
         # receive the same single, immutable namespace.
-        from ..runtime.cache import pin_prefix_cache_identity
+        from ..runtime.cache import (
+            inkling2_gear_law,
+            pin_prefix_cache_identity,
+            prefix_cache_dir_for_identity,
+        )
 
         kv_dtype = str(
             getattr(self._scheduler_config, "kv_cache_dtype", None) or "bf16"
         )
         lane = getattr(self, "_lane_matmul_receipt", None)
-        pin_prefix_cache_identity(
+        laws = [lane["law_id"] if lane else None, inkling2_gear_law(self._model)]
+        identity = pin_prefix_cache_identity(
             self,
             raw_model_name=self.model_name,
             checkpoint_source=checkpoint_source,
             kv_dtype=kv_dtype,
-            numerical_law=lane["law_id"] if lane else None,
+            numerical_law="+".join(law for law in laws if law) or None,
         )
 
         # 0.9.13 PR-A: new-arch MTP inject dispatcher (Gemma 4 external
@@ -2578,7 +2689,7 @@ class BatchedEngine(BaseEngine):
         # traceback.
         sc = self._scheduler_config
         _new_arch_mtp = sc is not None and getattr(sc, "spec_decode", "none") == "mtp"
-        if _new_arch_mtp:
+        if sc is not None and _new_arch_mtp:
             # Codex round-G NIT #4 + BLOCKING #3: entire dispatch
             # gate now lives in :func:`_apply_mtp_dispatch` so tests
             # can exercise it end-to-end (not just via a source
@@ -2586,13 +2697,32 @@ class BatchedEngine(BaseEngine):
             # timeout that converts a stuck HF/DNS load into a
             # clean startup ``RuntimeError`` instead of an
             # indefinite hang.
-            with startup_failure_boundary("draft_attach"):
-                _apply_mtp_dispatch(
-                    model=self._model,
-                    model_name=self._model_name,
-                    scheduler_config=sc,
-                    executor=self._model_load_executor,
-                    checkpoint_source=checkpoint_source,
+            try:
+                with startup_failure_boundary("draft_attach"):
+                    _apply_mtp_dispatch(
+                        model=self._model,
+                        model_name=self._model_name,
+                        scheduler_config=sc,
+                        executor=self._model_load_executor,
+                        checkpoint_source=checkpoint_source,
+                    )
+            except _MTPDraftNotAttachedError:
+                # The draft is an optimization (#6098): serve without it.
+                # A timed-out dispatch may still be mutating the model, so
+                # it keeps aborting startup. Clearing the request on this
+                # engine's own config keeps the scheduler from reading any
+                # draft surface off the model.
+                self._scheduler_config = replace(
+                    sc,
+                    spec_decode="none",
+                    enable_mtp=False,
+                    mtp_continuous_batching=False,
+                    mtp_allow_dynamic_membership=False,
+                )
+                self._startup_fallback = "draft_attach"
+                logger.warning(
+                    "The requested MTP draft was not attached; serving with "
+                    "plain decode. Pass --no-spec-decode to skip the attempt."
                 )
 
         # Resolve the per-model Metal budget on the model-owning worker
@@ -2604,6 +2734,20 @@ class BatchedEngine(BaseEngine):
 
         # Create engine config
         scheduler_config = self._scheduler_config or SchedulerConfig()
+        self._rapid_mlx_prefix_cache_snapshot_dir = None
+        if identity and scheduler_config.prefix_cache_disk_gb != 0:
+            from .. import disk_caches
+
+            if not disk_caches.disabled():
+                self._rapid_mlx_prefix_cache_snapshot_dir = (
+                    prefix_cache_dir_for_identity(
+                        self._prefix_cache_model_name, identity
+                    )
+                )
+                scheduler_config = replace(
+                    scheduler_config,
+                    prefix_cache_snapshot_dir=self._rapid_mlx_prefix_cache_snapshot_dir,
+                )
         engine_config = EngineConfig(
             model_name=self.model_name,
             profile_name=self._profile_name,
@@ -2615,6 +2759,7 @@ class BatchedEngine(BaseEngine):
             no_hybrid=self._no_hybrid,
             force_spec_decode=self._force_spec_decode,
             no_spec_decode=self._no_spec_decode,
+            prefix_cache_fallback=True,
         )
 
         # Create async engine and hand it the EXISTING model-load executor
@@ -2751,7 +2896,10 @@ class BatchedEngine(BaseEngine):
                     f"({effective_utilization * 100:.0f}% of "
                     f"{max_recommended / 1e9:.1f}GB, "
                     f"weights={weights_bytes / 1e9:.1f}GB), "
-                    f"cache_limit={cache_limit / 1e9:.1f}GB"
+                    f"cache_limit={cache_limit / 1e9:.1f}GB "
+                    # The two are not a sum: MLX frees cached buffers as
+                    # active + cache nears the allocation limit (#6178).
+                    f"(reclaimed first, not added to the allocation limit)"
                 )
             except Exception as limit_exc:
                 logger.warning(

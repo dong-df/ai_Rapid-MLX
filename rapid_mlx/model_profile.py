@@ -64,6 +64,16 @@ Modality = Literal[
 VideoGenerationMode = Literal["text-to-video", "image-to-video"]
 VIDEO_GENERATION_MODES: tuple[VideoGenerationMode, ...] = get_args(VideoGenerationMode)
 
+# Closed set shared by catalog defaults, the serve flag, and the OpenAI API.
+VALID_REASONING_EFFORTS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
+
 
 @dataclass(frozen=True, kw_only=True)
 class ModelProfile:
@@ -128,6 +138,8 @@ class ModelProfile:
     # --- Parser defaults ---
     tool_call_parser: str | None = None
     reasoning_parser: str | None = None
+    # Server default used when this alias is selected without a CLI override.
+    default_reasoning_effort: str | None = None
     # Optional key into the bundled chat-template registry.  This is resolved
     # once when the tokenizer/processor is loaded; request rendering never
     # infers a template from a model name or from template contents.
@@ -304,6 +316,10 @@ class ModelProfile:
     # it, text models use the footprint check unless enforce_min_memory is set;
     # other modalities refuse uncached loads. None leaves admission to estimates.
     min_memory_gb: float | None = None
+    # Lower floor that applies only when the user explicitly passes
+    # ``serve --ssd-offload`` (large embedding tables stay on SSD).
+    ssd_offload_min_memory_gb: float | None = None
+    ssd_offload_resident_memory_gb: float | None = None
     # Qualified peak resident memory in GiB when weights are partly offloaded.
     resident_memory_gb: float | None = None
     # A small set of measured, experimental giant-model lanes must refuse

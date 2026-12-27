@@ -41,6 +41,8 @@ struct ModelInfoCatalogTests {
         ("gemma-3-27b-4bit", "Gemma 3", 8_192),
         ("deepseek-v41-flash-1017", "DeepSeek V4.1", 131_072),
         ("deepseek-v4.1-flash-1017", "DeepSeek V4.1", 131_072),
+        ("deepseek-v41-flash-1214", "DeepSeek V4.1", 65_536),
+        ("unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "DeepSeek V4.1", 65_536),
         ("deepseek-v4-flash-4bit", "DeepSeek V4", 131_072),
         ("qwen3.8-27b-4bit", "Qwen 3.8", 32_768),
         ("qwen3-8b-4bit", "Qwen 3", 32_768),
@@ -100,16 +102,33 @@ struct ModelInfoCatalogTests {
 
     @Test("Liquid families and LFM3 context windows")
     func liquidFamilies() {
-        for alias in ["lfm3-1.7b-8bit", "lfm3-vl-2b-8bit", "lfm2.5-1b-4bit", "lfm2.5-8b-a1b-4bit"] {
+        for alias in [
+            "lfm3-1.7b-4bit", "lfm3-1.7b-8bit", "lfm3-vl-2b-4bit", "lfm3-vl-2b-8bit",
+            "lfm2.5-1b-4bit", "lfm2.5-8b-a1b-4bit"
+        ] {
             #expect(ModelBrandStyle.brand(forAlias: alias) == .liquid)
             #expect(ModelBrandStyle.monogram(forAlias: alias) == "Lf")
         }
-        #expect(ModelBrandStyle.displayFamily(forAlias: "lfm3-1.7b-8bit") == "LFM3")
-        #expect(ModelBrandStyle.displayFamily(forAlias: "lfm3-vl-2b-8bit") == "LFM3 VL")
-        #expect(ModelInfoCatalog.contextWindowFallback(forAlias: "lfm3-1.7b-8bit") == 262_144)
-        #expect(ModelInfoCatalog.contextWindowFallback(forAlias: "lfm3-vl-2b-8bit") == 128_000)
-        #expect(ModelBrandStyle.modelType(forAlias: "lfm3-vl-2b-8bit") == .vision)
-        #expect(ModelBrandStyle.modelType(forAlias: "lfm3-1.7b-8bit") == .chat)
+        for alias in ["lfm3-1.7b-4bit", "lfm3-1.7b-8bit"] {
+            #expect(ModelBrandStyle.displayFamily(forAlias: alias) == "LFM3")
+            #expect(ModelInfoCatalog.contextWindowFallback(forAlias: alias) == 262_144)
+            #expect(ModelBrandStyle.modelType(forAlias: alias) == .chat)
+        }
+        for alias in ["lfm3-vl-2b-4bit", "lfm3-vl-2b-8bit"] {
+            #expect(ModelBrandStyle.displayFamily(forAlias: alias) == "LFM3 VL")
+            #expect(ModelInfoCatalog.contextWindowFallback(forAlias: alias) == 128_000)
+            #expect(ModelBrandStyle.modelType(forAlias: alias) == .vision)
+        }
+    }
+
+    @Test("Muse Glimmer 1.5 uses the context window reported by the server")
+    func museGlimmer15Context() {
+        let alias = "muse-glimmer-1.5-30b-4bit"
+        #expect(ModelBrandStyle.displayFamily(forAlias: alias) == "Muse Glimmer 1.5")
+        #expect(ModelBrandStyle.modelType(forAlias: alias) == .chat)
+        #expect(ModelInfoCatalog.contextWindowFallback(forAlias: alias) == nil)
+        let info = ModelInfoCatalog.info(for: alias, hfRepo: nil, serverContextWindow: 1_048_576)
+        #expect(info.contextWindow == 1_048_576)
     }
 
     @Test("Unknown alias families return nil context — meter shows '—', not a guess")

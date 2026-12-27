@@ -99,6 +99,7 @@ struct ModelDisplayNameTests {
         ("minicpm5-1b-4bit", "MiniCPM 5 · 1B"),
         ("minicpm-v4.7-1b-8bit", "MiniCPM-V 4.7 · 1B · 8-bit"),
         ("muse-glimmer-30b-4bit", "Muse Glimmer · 30B"),
+        ("muse-glimmer-1.5-30b-4bit", "Muse Glimmer 1.5 · 30B"),
         ("vibethinker-1.5b-4bit", "VibeThinker · 1.5B"),
         ("nanbeige4.1-3b-4bit", "Nanbeige 4.1 · 3B"),
         ("qwopus-9b-4bit", "Qwopus · 9B"),
@@ -150,7 +151,9 @@ struct ModelDisplayNameTests {
             ("llama-3.1-8b-8bit", "Llama 3.1"),
             ("gpt-oss-20b-4bit", "GPT-OSS"),
             ("devstral-24b-4bit", "Devstral"),
-            ("lfm3-1.7b-8bit", "LFM3")
+            ("lfm3-1.7b-4bit", "LFM3"),
+            ("lfm3-1.7b-8bit", "LFM3"),
+            ("lfm3-vl-2b-4bit", "LFM3 VL")
         ] {
             #expect(ModelBrandStyle.displayFamily(forAlias: alias) == expected)
         }

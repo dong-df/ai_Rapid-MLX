@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Any
 
@@ -795,6 +796,33 @@ def test_probe_size_fallback_timestamps_and_etags(monkeypatch):
     assert drift._etag_sha256('"not-a-sha"') is None
 
 
+class _StalledBody(Response):
+    def __init__(self, error: Exception):
+        super().__init__(200)
+        self.error = error
+
+    def read(self, amount: int | None = None) -> bytes:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError("The read operation timed out"), IncompleteRead(b"{")]
+)
+def test_stalled_body_read_is_requested_again(monkeypatch, error):
+    """A body that stalls after the headers arrived is transient, not drift."""
+    body = b"{}"
+    item = drift.HfFile("config.json", len(body), None, "x" * 40)
+    responses = [_StalledBody(error), Response(200, body)]
+    monkeypatch.setattr(drift, "_request", lambda *_a, **_k: responses.pop(0))
+    probe = drift._public_probe("org/repo", item)
+    assert (probe.size, probe.blob_oid) == (len(body), drift._git_blob_oid(body))
+    assert responses == []
+
+    monkeypatch.setattr(drift, "_request", lambda *_a, **_k: _StalledBody(error))
+    with pytest.raises(type(error)):
+        drift._public_probe("org/repo", item)
+
+
 def test_catalog_shapes(monkeypatch):
     monkeypatch.setattr(
         drift, "_get_json", lambda _url: {"models": [{"alias": "a"}, "bad"]}
@@ -1030,6 +1058,19 @@ def test_admission_abort_wait_and_immediate_deadline_paths():
     with pytest.raises(RuntimeError, match="deadline reached"):
         gate.acquire(lambda: 10.0, lambda _seconds: None)
     assert gate.abort_event.is_set()
+    # Later probes report the cause that stopped the audit, and a second
+    # abort does not overwrite it.
+    gate.abort("something later")
+    with pytest.raises(drift._AuditAbortError, match="the audit deadline was reached"):
+        gate._check_abort()
+
+    gate.reset(2, deadline=10.0)
+    with pytest.raises(RuntimeError, match="exceeds audit deadline"):
+        gate.wait_delay(30.0, lambda: 0.0, lambda _delay: None)
+    with pytest.raises(
+        drift._AuditAbortError, match="a required mirror wait exceeded the audit"
+    ):
+        gate._check_abort()
 
     class AbortDuringWait:
         aborted = False
